@@ -1,24 +1,20 @@
-# One-shot LoRA scale for a util-ui command. Does not update Stable-LoRA flags.
+# One-shot LoRA B reset for a util-ui command. Does not update Stable-LoRA flags.
 
 import json
 from pathlib import Path
 
+import torch
+
 from extensions_built_in.diffusion_models.z_image_diffsynth.stable_lora import (
     setup_stable_lora,
-    shrink_matrix,
 )
 
-GROW_ACTION = "grow_lora"
-SHRINK_ACTION = "shrink_lora"
-ACTION_FACTORS = {
-    GROW_ACTION: 1.1,
-    SHRINK_ACTION: 0.9,
-}
+RESET_ACTION = "reset_lora"
 ACTIONS_PATH = Path(__file__).with_name("actions.json")
 
 _SKIP_LOGS = {
-    "peft_dora": "[zimage_diffsynth] lora_scale skipped: peft_dora",
-    "no_pairs": "[zimage_diffsynth] lora_scale skipped: no LoRA A/B pairs",
+    "peft_dora": "[zimage_diffsynth] lora_reset skipped: peft_dora",
+    "no_pairs": "[zimage_diffsynth] lora_reset skipped: no LoRA A/B pairs",
 }
 
 
@@ -32,24 +28,16 @@ def load_actions() -> list:
     return loaded
 
 
-def _factor_text(factor: float) -> str:
-    text = f"{factor:.6f}".rstrip("0").rstrip(".")
-    return text if text else "0"
+def reset_log(pair_count: int) -> str:
+    return f"[zimage_diffsynth] lora_reset pairs={pair_count}"
 
 
-def scale_log(pair_count: int, factor: float) -> str:
-    return (
-        f"[zimage_diffsynth] lora_scale factor={_factor_text(factor)} "
-        f"pairs={pair_count}"
-    )
-
-
-def scale_lora(network, factor: float = ACTION_FACTORS[SHRINK_ACTION]) -> str:
-    """Multiply every current pair's A and B by ``factor``. Return the log line.
+def reset_lora_b(network) -> str:
+    """Set every current pair's B to zero. Return the log line.
 
     ``pair.stable`` on the pairs this call builds is left at its default.
     Caller-owned pair objects are not updated. ``stable_lora.pt`` and optimizer
-    state are not read or written.
+    state are not read or written. A is not written.
     """
     setup = setup_stable_lora(network)
     if setup.skip_reason is not None:
@@ -59,7 +47,7 @@ def scale_lora(network, factor: float = ACTION_FACTORS[SHRINK_ACTION]) -> str:
             raise ValueError(
                 f"unknown util-ui skip reason: {setup.skip_reason}"
             ) from exc
-    for pair in setup.pairs:
-        shrink_matrix(pair.A, factor)
-        shrink_matrix(pair.B, factor)
-    return scale_log(len(setup.pairs), factor)
+    with torch.no_grad():
+        for pair in setup.pairs:
+            pair.B.zero_()
+    return reset_log(len(setup.pairs))

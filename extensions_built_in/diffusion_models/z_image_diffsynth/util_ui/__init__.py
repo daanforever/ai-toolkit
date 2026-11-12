@@ -1,4 +1,4 @@
 from .queue import drain_runtime_commands
-from .scale import load_actions, scale_lora
+from .reset import load_actions, reset_lora_b
 
-__all__ = ["drain_runtime_commands", "load_actions", "scale_lora"]
+__all__ = ["drain_runtime_commands", "load_actions", "reset_lora_b"]

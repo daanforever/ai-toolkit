@@ -1,12 +1,7 @@
 [
   {
-    "id": "grow_lora",
-    "icon": "ArrowUp",
-    "title": "Multiply LoRA A and B by 1.1"
-  },
-  {
-    "id": "shrink_lora",
-    "icon": "ArrowDown",
-    "title": "Multiply LoRA A and B by 0.9"
+    "id": "reset_lora",
+    "icon": "Undo2",
+    "title": "Set LoRA B to 0"
   }
 ]

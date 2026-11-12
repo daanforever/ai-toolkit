@@ -78,21 +78,16 @@ describe('GET /api/jobs/:id/ui-actions', () => {
     expect(await response.json()).toEqual({ error: 'Job not found' });
   });
 
-  it('returns the shrink button for z_image_diffsynth_trainer', async () => {
+  it('returns the reset button for z_image_diffsynth_trainer', async () => {
     runningJob();
     const response = await get('job-1');
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({
       actions: [
         {
-          id: 'grow_lora',
-          icon: 'ArrowUp',
-          title: 'Multiply LoRA A and B by 1.1',
-        },
-        {
-          id: 'shrink_lora',
-          icon: 'ArrowDown',
-          title: 'Multiply LoRA A and B by 0.9',
+          id: 'reset_lora',
+          icon: 'Undo2',
+          title: 'Set LoRA B to 0',
         },
       ],
     });
@@ -108,7 +103,7 @@ describe('GET /api/jobs/:id/ui-actions', () => {
 
 describe('POST /api/jobs/:id/ui-actions', () => {
   it('returns 404 when the job does not exist', async () => {
-    const response = await post('missing', { action: 'shrink_lora' });
+    const response = await post('missing', { action: 'reset_lora' });
     expect(response.status).toBe(404);
     expect(await response.json()).toEqual({ error: 'Job not found' });
     expect(state.commands).toEqual([]);
@@ -116,7 +111,7 @@ describe('POST /api/jobs/:id/ui-actions', () => {
 
   it('returns 400 for another process type', async () => {
     runningJob('diffusion_trainer');
-    const response = await post('job-1', { action: 'shrink_lora' });
+    const response = await post('job-1', { action: 'reset_lora' });
     expect(response.status).toBe(400);
     expect(await response.json()).toEqual({ error: 'ui actions require z_image_diffsynth_trainer' });
     expect(state.commands).toEqual([]);
@@ -132,7 +127,7 @@ describe('POST /api/jobs/:id/ui-actions', () => {
 
   it('returns 409 when the job is not running', async () => {
     runningJob('z_image_diffsynth_trainer', 'stopped', false);
-    const response = await post('job-1', { action: 'shrink_lora' });
+    const response = await post('job-1', { action: 'reset_lora' });
     expect(response.status).toBe(409);
     expect(await response.json()).toEqual({ error: 'job is not running' });
     expect(state.commands).toEqual([]);
@@ -140,7 +135,7 @@ describe('POST /api/jobs/:id/ui-actions', () => {
 
   it('returns 409 when stop is set', async () => {
     runningJob('z_image_diffsynth_trainer', 'running', true);
-    const response = await post('job-1', { action: 'shrink_lora' });
+    const response = await post('job-1', { action: 'reset_lora' });
     expect(response.status).toBe(409);
     expect(await response.json()).toEqual({ error: 'job is not running' });
     expect(state.commands).toEqual([]);
@@ -148,16 +143,17 @@ describe('POST /api/jobs/:id/ui-actions', () => {
 
   it('inserts one RuntimeCommand and does not write RuntimeParams', async () => {
     runningJob();
-    const response = await post('job-1', { action: 'shrink_lora' });
+    const response = await post('job-1', { action: 'reset_lora' });
     expect(response.status).toBe(200);
-    expect(state.commands).toEqual([{ jobId: 'job-1', action: 'shrink_lora' }]);
-    expect(await response.json()).toMatchObject({ id: 1, jobId: 'job-1', action: 'shrink_lora' });
+    expect(state.commands).toEqual([{ jobId: 'job-1', action: 'reset_lora' }]);
+    expect(await response.json()).toMatchObject({ id: 1, jobId: 'job-1', action: 'reset_lora' });
   });
 
-  it('inserts one grow_lora command', async () => {
+  it('rejects the removed grow action', async () => {
     runningJob();
     const response = await post('job-1', { action: 'grow_lora' });
-    expect(response.status).toBe(200);
-    expect(state.commands).toEqual([{ jobId: 'job-1', action: 'grow_lora' }]);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: 'unknown ui action' });
+    expect(state.commands).toEqual([]);
   });
 });

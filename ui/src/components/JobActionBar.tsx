@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
-import { Eye, Trash2, Pen, Play, Pause, Cog, X, RotateCcw, Eraser, ChevronsUp, ChevronsDown, ArrowUp, ArrowDown } from 'lucide-react';
+import { Eye, Trash2, Pen, Play, Pause, Cog, X, RotateCcw, Eraser, ChevronsUp, ChevronsDown, Undo2 } from 'lucide-react';
 import { Button } from '@headlessui/react';
 import { openConfirm } from '@/components/ConfirmModal';
 import { Job } from '@prisma/client';
@@ -28,9 +28,8 @@ interface ExtensionAction {
   title: string;
 }
 
-const EXTENSION_ICONS: Record<string, typeof ArrowUp> = {
-  ArrowUp,
-  ArrowDown,
+const EXTENSION_ICONS: Record<string, typeof Undo2> = {
+  Undo2,
 };
 
 export default function JobActionBar({
@@ -113,7 +112,15 @@ export default function JobActionBar({
               key={action.id}
               title={action.title}
               disabled={extensionBusy}
-              onClick={() => postExtensionAction(action.id)}
+              onClick={() => {
+                openConfirm({
+                  title: 'Reset LoRA B',
+                  message: `Set the LoRA B weights of job "${job.name}" to zero? This cannot be recovered.`,
+                  type: 'warning',
+                  confirmText: 'Reset',
+                  onConfirm: () => postExtensionAction(action.id),
+                });
+              }}
               className="ml-2 opacity-100"
             >
               <Icon />

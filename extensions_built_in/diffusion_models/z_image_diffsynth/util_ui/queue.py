@@ -1,12 +1,12 @@
-# Drain RuntimeCommand rows for the current job. One row is one scale.
+# Drain RuntimeCommand rows for the current job. One row is one LoRA B reset.
 
 import sqlite3
 
 from toolkit.print import print_acc
 
-from extensions_built_in.diffusion_models.z_image_diffsynth.util_ui.scale import (
-    ACTION_FACTORS,
-    scale_lora,
+from extensions_built_in.diffusion_models.z_image_diffsynth.util_ui.reset import (
+    RESET_ACTION,
+    reset_lora_b,
 )
 
 
@@ -43,7 +43,7 @@ def drain_runtime_commands(trainer) -> None:
     """Apply pending commands, then delete each applied id.
 
     An unknown action raises ``ValueError`` and that row stays. The connection
-    is not held across ``scale_lora``.
+    is not held across ``reset_lora_b``.
     """
     if not getattr(trainer, "is_ui_trainer", False):
         return
@@ -53,9 +53,7 @@ def drain_runtime_commands(trainer) -> None:
     if not rows:
         return
     for row_id, action in rows:
-        try:
-            factor = ACTION_FACTORS[action]
-        except KeyError as exc:
-            raise ValueError(f"unknown util-ui action: {action}") from exc
-        print_acc(scale_lora(trainer.network, factor))
+        if action != RESET_ACTION:
+            raise ValueError(f"unknown util-ui action: {action}")
+        print_acc(reset_lora_b(trainer.network))
         _delete_command(trainer, row_id)
