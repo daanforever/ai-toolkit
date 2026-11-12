@@ -91,6 +91,100 @@ def test_optimizer_step_metrics_running_max_decays():
     assert metrics.get_mean_grad_rms_max() == pytest.approx(first_grad_max * 0.5)
 
 
+def test_max_rms_drops_to_remaining_tensor_after_peak_is_zeroed():
+    peak = nn.Parameter(torch.full((4, 4), 1.0))
+    other = nn.Parameter(torch.full((4, 4), 0.25))
+    opt = torch.optim.SGD([{"params": [peak, other], "name": "block"}], lr=0.0)
+    metrics = OptimizerStepMetrics(rms_max_decay_rate=0.5)
+    peak.grad = torch.ones_like(peak)
+    other.grad = torch.ones_like(other)
+    metrics.before_step(opt)
+    opt.step()
+    metrics.after_step(opt)
+    assert metrics.get_max_rms()["block"] == pytest.approx(
+        OptimizerStepMetrics._rms(peak).item()
+    )
+
+    with torch.no_grad():
+        peak.zero_()
+    peak.grad = torch.ones_like(peak)
+    other.grad = torch.ones_like(other)
+    metrics.before_step(opt)
+    assert metrics.get_max_rms()["block"] == pytest.approx(
+        OptimizerStepMetrics._rms(other).item()
+    )
+
+
+def test_max_rms_follows_lower_param_rms_on_the_next_step():
+    p = nn.Parameter(torch.full((4, 4), 1.0))
+    opt = torch.optim.SGD([{"params": [p], "name": "layer0"}], lr=0.0)
+    metrics = OptimizerStepMetrics(rms_max_decay_rate=0.5)
+    p.grad = torch.ones_like(p)
+    metrics.before_step(opt)
+    opt.step()
+    metrics.after_step(opt)
+    first_grad_max = metrics.get_mean_grad_rms_max()
+
+    with torch.no_grad():
+        p.copy_(torch.full_like(p, 0.2))
+    p.grad = torch.ones_like(p) * 0.1
+    metrics.before_step(opt)
+    opt.step()
+    metrics.after_step(opt)
+    assert metrics.get_max_rms()["layer0"] == pytest.approx(
+        OptimizerStepMetrics._rms(p).item()
+    )
+    assert metrics.get_mean_grad_rms_max() == pytest.approx(first_grad_max * 0.5)
+
+
+def _assign_grads(*params: nn.Parameter) -> None:
+    for param in params:
+        param.grad = torch.ones_like(param)
+
+
+def test_paired_rms_is_the_larger_product_and_zero_after_b_reset():
+    a0 = nn.Parameter(torch.full((4, 4), 1.0))
+    b0 = nn.Parameter(torch.full((4, 4), 0.1))
+    a1 = nn.Parameter(torch.full((4, 4), 0.2))
+    b1 = nn.Parameter(torch.full((4, 4), 0.2))
+    magnitude = nn.Parameter(torch.full((4, 4), 5.0))
+    OptimizerStepMetrics.tag_lora_ab_pair(1, a0, b0)
+    OptimizerStepMetrics.tag_lora_ab_pair(2, a1, b1)
+    params = (a0, b0, a1, b1, magnitude)
+    opt = torch.optim.SGD([{"params": list(params), "name": "layer0"}], lr=0.0)
+    metrics = OptimizerStepMetrics()
+    _assign_grads(*params)
+    metrics.before_step(opt)
+
+    rms = OptimizerStepMetrics._rms
+    products = (rms(a0).item() * rms(b0).item(), rms(a1).item() * rms(b1).item())
+    assert metrics.get_max_rms()["layer0"] == pytest.approx(max(products))
+    assert metrics.get_max_rms()["layer0"] < rms(a0).item()
+    mean_a = (rms(a0).item() + rms(a1).item()) / 2
+    mean_b = (rms(b0).item() + rms(b1).item()) / 2
+    assert metrics.get_mean_rms() == pytest.approx(mean_a * mean_b)
+
+    with torch.no_grad():
+        b0.zero_()
+        b1.zero_()
+    _assign_grads(*params)
+    metrics.before_step(opt)
+    assert metrics.get_max_rms()["layer0"] == pytest.approx(0.0)
+    assert metrics.get_mean_rms() == pytest.approx(0.0)
+
+
+def test_nonfinite_pair_omits_layer_from_max_rms():
+    a = nn.Parameter(torch.full((4,), float("nan")))
+    b = nn.Parameter(torch.ones(4))
+    OptimizerStepMetrics.tag_lora_ab_pair(1, a, b)
+    opt = torch.optim.SGD([{"params": [a, b], "name": "layer0"}], lr=0.0)
+    metrics = OptimizerStepMetrics()
+    a.grad = torch.ones_like(a)
+    b.grad = torch.ones_like(b)
+    metrics.before_step(opt)
+    assert "layer0" not in metrics.get_max_rms()
+
+
 def test_nonfinite_candidate_leaves_finite_running_extrema():
     p = nn.Parameter(torch.ones(4, 4))
     opt = torch.optim.SGD([{"params": [p], "name": "layer0"}], lr=0.1)
@@ -101,7 +195,7 @@ def test_nonfinite_candidate_leaves_finite_running_extrema():
     metrics.after_step(opt)
     finite_grad_max = metrics.get_mean_grad_rms_max()
     finite_min = metrics.get_min_rms()
-    finite_named_max = metrics.get_max_rms()["layer0"]
+    assert "layer0" in metrics.get_max_rms()
     finite_update_max = metrics.get_mean_update_rms_max()
 
     with torch.no_grad():
@@ -113,7 +207,7 @@ def test_nonfinite_candidate_leaves_finite_running_extrema():
 
     assert metrics.get_mean_grad_rms_max() == pytest.approx(finite_grad_max * 0.5)
     assert metrics.get_min_rms() == pytest.approx(finite_min / 0.5)
-    assert metrics.get_max_rms()["layer0"] == pytest.approx(finite_named_max * 0.5)
+    assert "layer0" not in metrics.get_max_rms()
     assert metrics.get_mean_update_rms_max() == pytest.approx(finite_update_max * 0.5)
 
 

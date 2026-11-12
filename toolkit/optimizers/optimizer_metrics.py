@@ -18,8 +18,9 @@ class OptimizerStepMetrics:
     """
 
     _RUNNING_SENTINEL_KEYS = frozenset(
-        {"rms_max", "rms_min", "update_rms_max", "grad_rms_max"}
+        {"rms_min", "update_rms_max", "grad_rms_max"}
     )
+    _AB_PAIR_ATTR = "_ab_pair"
 
     def __init__(self, rms_max_decay_rate: float = 0.97, eps: float = 1e-30):
         rms_max_decay_rate = float(rms_max_decay_rate)
@@ -33,6 +34,8 @@ class OptimizerStepMetrics:
         self._groups: List[dict] = []
         self._snapshots: Dict[int, torch.Tensor] = {}
         self._before_rows: Optional[List[list]] = None
+        self._ab_a: List[float] = []
+        self._ab_b: List[float] = []
 
     @staticmethod
     def _rms(tensor: torch.Tensor) -> torch.Tensor:
@@ -103,6 +106,61 @@ class OptimizerStepMetrics:
         store[key] = torch.minimum(current, candidate)
 
     @staticmethod
+    def tag_lora_ab_pair(
+        pair_id: int,
+        down: torch.nn.Parameter,
+        up: torch.nn.Parameter,
+    ) -> None:
+        """Mark one module's down and up weights. A later pack overwrites the tag."""
+        setattr(down, OptimizerStepMetrics._AB_PAIR_ATTR, (pair_id, "A"))
+        setattr(up, OptimizerStepMetrics._AB_PAIR_ATTR, (pair_id, "B"))
+
+    @staticmethod
+    def _finite_ab_products(rows):
+        """Finite A×B products for complete pairs, or None when this step has none.
+
+        A complete pair is both sides present in ``rows``. A missing side is skipped.
+        Non-finite sides drop that pair from the product and from the side means.
+        """
+        by_id: Dict[int, dict] = {}
+        for param, param_rms, _grad_rms, _numel in rows:
+            tag = getattr(param, OptimizerStepMetrics._AB_PAIR_ATTR, None)
+            if not isinstance(tag, tuple) or len(tag) != 2:
+                continue
+            pair_id, side = tag
+            if side not in ("A", "B"):
+                continue
+            by_id.setdefault(pair_id, {})[side] = param_rms
+        products: List[float] = []
+        a_values: List[float] = []
+        b_values: List[float] = []
+        saw_complete = False
+        for bucket in by_id.values():
+            if "A" not in bucket or "B" not in bucket:
+                continue
+            saw_complete = True
+            if not bool(torch.isfinite(bucket["A"])) or not bool(torch.isfinite(bucket["B"])):
+                continue
+            a_rms = float(bucket["A"].item())
+            b_rms = float(bucket["B"].item())
+            a_values.append(a_rms)
+            b_values.append(b_rms)
+            products.append(a_rms * b_rms)
+        if not saw_complete:
+            return None
+        return products, a_values, b_values
+
+    @staticmethod
+    def _assign_current_max(store: dict, key: str, candidate: torch.Tensor) -> None:
+        """Store the max finite value in ``candidate``, or drop ``key`` when none exist."""
+        masked = OptimizerStepMetrics._mask_nonfinite(candidate, float("-inf"))
+        value = masked.amax()
+        if not torch.isfinite(value):
+            store.pop(key, None)
+            return
+        store[key] = value.detach()
+
+    @staticmethod
     def _maybe_running_max(store: dict, key: str, candidate: torch.Tensor) -> None:
         masked = OptimizerStepMetrics._mask_nonfinite(candidate, float("-inf"))
         OptimizerStepMetrics._running_max_update(store, key, masked.amax())
@@ -133,12 +191,12 @@ class OptimizerStepMetrics:
         self._ensure_groups(optimizer)
         self._snapshots = {}
         self._before_rows = [[] for _ in optimizer.param_groups]
+        self._ab_a = []
+        self._ab_b = []
         dr = self.rms_max_decay_rate
 
         for gi, group in enumerate(optimizer.param_groups):
             gs = self._groups[gi]
-            if "rms_max" in gs:
-                gs["rms_max"] = gs["rms_max"] * dr
             if "rms_min" in gs:
                 gs["rms_min"] = gs["rms_min"] / dr
             if "update_rms_max" in gs:
@@ -166,6 +224,7 @@ class OptimizerStepMetrics:
         rows = self._before_rows[gi] if self._before_rows is not None else []
         gs = self._groups[gi]
         if not rows:
+            gs.pop("rms_max", None)
             return
         ref_device = rows[0][0].device
         ref_dtype = rows[0][0].dtype
@@ -179,7 +238,18 @@ class OptimizerStepMetrics:
         w = torch.tensor(weights, device=ref_device, dtype=ref_dtype)
         pr = torch.stack(pr_values)
         gr = torch.stack(gr_values)
-        self._maybe_running_max(gs, "rms_max", pr)
+        paired = self._finite_ab_products(rows)
+        if paired is None:
+            self._assign_current_max(gs, "rms_max", pr)
+        else:
+            products, a_values, b_values = paired
+            if products:
+                product_t = torch.tensor(products, device=ref_device, dtype=ref_dtype)
+                self._assign_current_max(gs, "rms_max", product_t)
+            else:
+                gs.pop("rms_max", None)
+            self._ab_a.extend(a_values)
+            self._ab_b.extend(b_values)
         self._maybe_running_min(gs, "rms_min", pr)
         self._maybe_running_max(gs, "grad_rms_max", gr)
         avg_rms = (torch.sum(pr * w) / (torch.sum(w) + 1e-12)).item()
@@ -273,6 +343,8 @@ class OptimizerStepMetrics:
         return [self._scalar_item(gs, "param_rms", 0.0) for gs in self._groups]
 
     def get_mean_rms(self) -> float:
+        if self._ab_a and self._ab_b:
+            return (sum(self._ab_a) / len(self._ab_a)) * (sum(self._ab_b) / len(self._ab_b))
         return self._mean_per_group(self.get_rms())
 
     def get_max_rms(self) -> dict:

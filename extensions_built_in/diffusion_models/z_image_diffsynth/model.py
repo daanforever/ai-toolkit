@@ -13,6 +13,7 @@ from toolkit.samplers.custom_flowmatch_sampler import CustomFlowMatchEulerDiscre
 from .scheduler_config import build_scheduler_config
 from .scheduler_adapter import DiffSynthZImageSchedulerAdapter
 from toolkit.accelerator import unwrap_model
+from toolkit.optimizers.optimizer_metrics import OptimizerStepMetrics
 from toolkit.paths import normalize_path
 from toolkit.util.debug import memory_debug, is_debug_enabled
 
@@ -1169,6 +1170,10 @@ class ZImageDiffSynthModel(BaseModel):
             lora_params = []
             magnitude_params = []
             for lora in block_loras:
+                down = getattr(getattr(lora, "lora_down", None), "weight", None)
+                up = getattr(getattr(lora, "lora_up", None), "weight", None)
+                if isinstance(down, torch.nn.Parameter) and isinstance(up, torch.nn.Parameter):
+                    OptimizerStepMetrics.tag_lora_ab_pair(id(lora), down, up)
                 for name, param in lora.named_parameters():
                     if "magnitude" in name:
                         magnitude_params.append(param)

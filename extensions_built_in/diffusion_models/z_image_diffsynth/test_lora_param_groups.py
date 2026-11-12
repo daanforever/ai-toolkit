@@ -12,6 +12,7 @@ from extensions_built_in.diffusion_models.z_image_diffsynth.model import (
     ZImageDiffSynthModel,
 )
 from toolkit.optimizers.adafactor import Adafactor
+from toolkit.optimizers.optimizer_metrics import OptimizerStepMetrics
 
 
 class DummyLoRA(torch.nn.Module):
@@ -237,6 +238,65 @@ def test_model_optimizer_groups_dora_magnitude():
     by_name = {g["name"]: g for g in non_mag_groups}
     assert by_name["layers_0"]["index"] == 0
     assert by_name["layers_1"]["index"] == 1
+
+
+class _FactorLoRA(torch.nn.Module):
+    def __init__(self, lora_name: str, with_up: bool = True, with_magnitude: bool = False):
+        super().__init__()
+        self.lora_name = lora_name
+        self.lora_down = torch.nn.Linear(4, 2, bias=False)
+        if with_up:
+            self.lora_up = torch.nn.Linear(2, 3, bias=False)
+        else:
+            self.lora_up = torch.nn.Identity()
+        if with_magnitude:
+            self.magnitude = torch.nn.Parameter(torch.ones(2))
+
+
+def test_packer_tags_down_up_pair_and_leaves_magnitude_unmarked():
+    paired = _FactorLoRA(
+        "transformer$$_inner_dit$$layers$$0$$attention$$to_q",
+        with_magnitude=True,
+    )
+    bare = _FactorLoRA(
+        "transformer$$_inner_dit$$layers$$0$$attention$$to_k",
+        with_up=False,
+    )
+    with torch.no_grad():
+        paired.lora_down.weight.fill_(1.0)
+        paired.lora_up.weight.fill_(0.1)
+        bare.lora_down.weight.fill_(4.0)
+        paired.magnitude.fill_(5.0)
+    model = _make_model_stub()
+    network = SimpleNamespace(unet_loras=[paired, bare])
+    model.get_lora_optimizer_param_groups(network, unet_lr=1e-4, default_lr=1e-5)
+    groups = model.get_lora_optimizer_param_groups(network, unet_lr=1e-4, default_lr=1e-5)
+
+    attr = OptimizerStepMetrics._AB_PAIR_ATTR
+    down_tag = getattr(paired.lora_down.weight, attr)
+    up_tag = getattr(paired.lora_up.weight, attr)
+    assert down_tag == (id(paired), "A")
+    assert up_tag == (id(paired), "B")
+    assert not hasattr(paired.magnitude, attr)
+    assert not hasattr(bare.lora_down.weight, attr)
+
+    by_name = {group["name"]: group for group in groups}
+    assert any(param is paired.magnitude for param in by_name["layers_0_magnitude"]["params"])
+    assert all(param is not paired.magnitude for param in by_name["layers_0"]["params"])
+
+    for group in groups:
+        for param in group["params"]:
+            param.grad = torch.ones_like(param)
+    metrics = OptimizerStepMetrics()
+    metrics.before_step(torch.optim.SGD(groups, lr=0.0))
+    rms = OptimizerStepMetrics._rms
+    product = rms(paired.lora_down.weight).item() * rms(paired.lora_up.weight).item()
+    assert metrics.get_max_rms()["layers_0"] == pytest.approx(product)
+    assert metrics.get_max_rms()["layers_0"] < rms(bare.lora_down.weight).item()
+    assert metrics.get_mean_rms() == pytest.approx(product)
+    assert metrics.get_max_rms()["layers_0_magnitude"] == pytest.approx(
+        rms(paired.magnitude).item()
+    )
 
 
 # ---------------------------------------------------------------------------
