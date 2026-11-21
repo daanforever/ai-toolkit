@@ -1,5 +1,7 @@
 """Unit tests for Adafactor group-level warmup (_global_lr / _warmup_update_group)."""
 
+import math
+
 import pytest
 import torch
 
@@ -281,8 +283,12 @@ def test_warmup_boost_independent_groups_keep_previous_on_own_cleanup():
     assert g1.get("warmup_active") is True
 
 
-def test_warmup_scale_lr_lower_index_scale_finishes_earlier():
-    """With scale_lr_by_index, lower effective-target groups complete warmup first."""
+def test_warmup_scale_lr_keeps_effective_lr_on_gaussian_ramp():
+    """Index scaling changes the height of the ramp, not its step count.
+
+    Tail groups used to take the unscaled delta in effective space, finish early,
+    and then explode on the next segment when that LR was divided by the new weight.
+    """
     p_hi = torch.nn.Parameter(torch.ones(2))
     p_lo = torch.nn.Parameter(torch.ones(2))
     p_max = torch.nn.Parameter(torch.ones(2))
@@ -318,35 +324,25 @@ def test_warmup_scale_lr_lower_index_scale_finishes_earlier():
     target_lo = opt._to_effective_lr(lr, g_lo)
     assert target_lo == pytest.approx(lr * w_lo + eps0)
 
-    lr_start_u = lr * eps1
-    delta_ref = (lr - lr_start_u) / steps
-    start_lo = opt._to_effective_lr(lr_start_u, g_lo)
-    interp_lo = opt._to_effective_lr(lr, g_lo)
-    steps_to_lo = 0
-    for p in range(1, steps + 1):
-        if start_lo + (p - 1) * delta_ref >= interp_lo:
-            steps_to_lo = p
-            break
-    assert 0 < steps_to_lo < steps
-
-    for _ in range(steps_to_lo):
-        p_hi.grad = torch.zeros_like(p_hi)
-        p_lo.grad = torch.zeros_like(p_lo)
-        p_max.grad = torch.zeros_like(p_max)
+    for step_i in range(steps - 1):
+        for p in (p_hi, p_lo, p_max):
+            p.grad = torch.zeros_like(p)
         opt.step()
+        assert g_hi.get("warmup_active") is True
+        assert g_lo.get("warmup_active") is True
+        assert g_max.get("warmup_active") is True
+        progress = step_i
+        for group, weight in ((g_hi, w_hi), (g_lo, w_lo), (g_max, w_max)):
+            scheduled = lr * eps1 + progress * ((lr - lr * eps1) / steps)
+            assert group["warmup_lr"] == pytest.approx(scheduled * weight + eps0)
+            assert abs(group["warmup_lr"]) < 2.0
 
-    assert g_lo.get("warmup_complete_pending_cleanup") is True
-    assert g_hi.get("warmup_active") is True
-    assert "warmup_lr" in g_hi
-
-    p_hi.grad = torch.zeros_like(p_hi)
-    p_lo.grad = torch.zeros_like(p_lo)
-    p_max.grad = torch.zeros_like(p_max)
+    for p in (p_hi, p_lo, p_max):
+        p.grad = torch.zeros_like(p)
     opt.step()
-
-    assert "warmup_lr" not in g_lo
-    assert g_lo["lr_mean"].item() == pytest.approx(target_lo)
-    assert g_hi.get("warmup_active") is True or "warmup_lr" in g_hi
+    assert g_hi.get("warmup_complete_pending_cleanup") is True
+    assert g_lo.get("warmup_complete_pending_cleanup") is True
+    assert g_max.get("warmup_complete_pending_cleanup") is True
 
 
 def _warmup_key_snapshot(group):
@@ -546,3 +542,54 @@ def test_completed_warmup_scale_change_ramps_from_current_lr():
     assert g1["warmup_lr"] != pytest.approx(lr * eps1)
     assert g1["warmup_lr"] < prev
     assert g1["warmup_lr"] > target
+
+
+def test_narrow_scale_lr_retarget_does_not_explode():
+    """mean=0, std=0.1 on 30 layers must not turn a retarget into a ~1e14 LR.
+
+    Tail Gaussian weights are ~1e-22. Recovering the scheduled LR as
+    ``effective / weight`` and then stepping by that unscaled delta made the
+    next applied LR largely negative and destroyed the parameters.
+    """
+    n = 30
+    lr = 1e-4
+    params = []
+    groups = []
+    for i in range(n):
+        param = torch.nn.Parameter(torch.ones(4))
+        params.append(param)
+        groups.append({"params": [param], "index": i, "name": f"layers_{i}"})
+    opt = Adafactor(
+        groups,
+        lr=lr,
+        relative_step=False,
+        scale_parameter=False,
+        warmup_init=True,
+        warmup_steps=100,
+        beta1=None,
+        weight_decay=1e-2,
+        factored=False,
+        scale_lr_by_index=True,
+        scale_lr_mean=15.0,
+        scale_lr_std=0.25,
+        scale_lr_mask=["layers"],
+    )
+
+    def step():
+        for param in params:
+            param.grad = torch.ones_like(param) * 1e-3
+        opt.step()
+
+    for _ in range(40):
+        step()
+    opt.set_scale_lr_config(0.0, 0.1, ["layers"])
+    step()
+    step()
+
+    lrs = opt.get_learning_rates()
+    assert min(lrs) > -1e-3
+    assert max(lrs) < 1e-3
+    for param in params:
+        value = float(param.detach().float().pow(2).mean().sqrt())
+        assert math.isfinite(value)
+        assert value < 10.0

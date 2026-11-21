@@ -839,6 +839,9 @@ class Adafactor(torch.optim.Optimizer):
         lr = param_group.get("lr")
         if lr is not None:
             param_group["warmup_lr_previous"] = self._to_effective_lr(lr, param_group)
+            # Scheduled LR at the snap. The next segment reads this instead of
+            # dividing the effective LR by the Gaussian weight.
+            param_group["warmup_lr_unscaled"] = float(lr)
 
         if is_debug_enabled():
             print_acc(f"Adafactor: warmup stopped")
@@ -848,16 +851,18 @@ class Adafactor(torch.optim.Optimizer):
 
         Starts a new segment when ``group["lr"]``, ``warmup_steps``, ``warmup_boost``,
         or the scale fingerprint (``by_index`` / mean / std / mask) changes.
-        Segment: linear ramp stored in ``warmup_lr``. Unscaled geometry uses prior unscaled
-        start (or ``lr * eps[1]``) toward a boosted interp target; ``warmup_target`` stays the
-        scheduled ``lr``. When ``scale_lr_by_index`` applies to the group, the ramp runs in
-        effective-LR space with the absolute unscaled delta so lower-index-scale groups can
-        finish earlier; ``_get_lr`` must not scale ``warmup_lr`` again (``warmup_lr_effective``).
-        A scale change keeps ``warmup_lr_previous`` and reuses ``_index_lr_multiplier`` /
-        ``_to_effective_lr`` so the new segment starts at the current level.
-        ``warmup_lr_unscaled`` tracks the same progress in unscaled space for absolute WD.
-        Completion is per-group when ``warmup_lr`` reaches ``warmup_interp`` (or ``warmup_steps``
-        as a cap); cleanup runs on the next step via ``stop_warmup``.
+        Segment: linear ramp stored in ``warmup_lr``. ``warmup_delta`` is always the
+        scheduled per-step change. When ``scale_lr_by_index`` applies, ``warmup_start``
+        and ``warmup_interp`` are effective LRs, and the applied value is the
+        interpolation between them; ``warmup_lr_unscaled`` advances by ``warmup_delta``.
+        ``_get_lr`` must not scale ``warmup_lr`` again (``warmup_lr_effective``).
+        A new effective segment takes its scheduled start from ``warmup_lr_unscaled``
+        (or from the raw previous LR). It does not divide the effective LR by the
+        Gaussian weight.
+        A scale change keeps ``warmup_lr_previous`` so the applied LR continues from
+        the current level. Completion is per-group when ``warmup_lr`` reaches
+        ``warmup_interp`` (or ``warmup_steps`` as a cap); cleanup runs on the next
+        step via ``stop_warmup``.
         """
         scale_fp = self._scale_lr_fingerprint()
         stored_fp = group.get("warmup_scale_fp", None)
@@ -913,12 +918,13 @@ class Adafactor(torch.optim.Optimizer):
             if "warmup_lr_previous" in group:
                 if use_effective:
                     prev = group["warmup_lr_previous"]
-                    factor = self._index_lr_multiplier(group)
-                    eps0 = float(group["eps"][0])
-                    if factor > 0:
-                        lr_start_u = (prev - eps0) / factor
+                    tracked = group.get("warmup_lr_unscaled")
+                    if tracked is not None and math.isfinite(float(tracked)):
+                        lr_start_u = float(tracked)
+                    elif group.get("warmup_lr_effective"):
+                        lr_start_u = float(lr_target)
                     else:
-                        lr_start_u = group.get("warmup_target", lr_target)
+                        lr_start_u = float(prev)
                     lr_start = prev
                 else:
                     lr_start_u = group["warmup_lr_previous"]
@@ -975,17 +981,20 @@ class Adafactor(torch.optim.Optimizer):
             warmup_steps = group["warmup_steps"]
             lr_interp = group["warmup_interp"]
 
-            group["warmup_lr"] = warmup_start + warmup_progress * warmup_delta
+            applied_delta = warmup_delta
             if group.get("warmup_lr_effective"):
+                # warmup_start/interp are effective; warmup_delta stays scheduled.
+                applied_delta = (lr_interp - warmup_start) / warmup_steps
                 start_u = group.get("warmup_start_unscaled")
                 if start_u is not None:
                     group["warmup_lr_unscaled"] = (
                         start_u + warmup_progress * warmup_delta
                     )
+            group["warmup_lr"] = warmup_start + warmup_progress * applied_delta
             group["warmup_progress"] += 1
 
             warmup_lr = group["warmup_lr"]
-            if warmup_delta >= 0:
+            if applied_delta >= 0:
                 reached = warmup_lr >= lr_interp
             else:
                 reached = warmup_lr <= lr_interp
