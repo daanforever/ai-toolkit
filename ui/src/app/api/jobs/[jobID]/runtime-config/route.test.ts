@@ -159,6 +159,25 @@ describe('PATCH /api/jobs/:id/runtime-config linear_alpha', () => {
   });
 });
 
+describe('PATCH /api/jobs/:id/runtime-config weight_decay_mode', () => {
+  it('stores constant weight decay mode', async () => {
+    state.job = zImageLoraJob();
+    const response = await patch({ weight_decay_mode: 'constant' });
+    expect(response.status).toBe(200);
+    expect(state.writes[0].update).toEqual({ runtime_weight_decay_mode: 'constant' });
+  });
+
+  it('rejects an unknown weight decay mode without writing', async () => {
+    state.job = zImageLoraJob();
+    const response = await patch({ weight_decay_mode: 'wd' });
+    expect(response.status).toBe(400);
+    expect((await response.json()).error).toBe(
+      'weight_decay_mode must be one of: update_rms, param_rms, absolute, constant',
+    );
+    expect(state.writes).toEqual([]);
+  });
+});
+
 describe('PATCH /api/jobs/:id/runtime-config dataset_num_repeats', () => {
   it('stores a JSON array of repeats', async () => {
     state.job = zImageLoraJob();

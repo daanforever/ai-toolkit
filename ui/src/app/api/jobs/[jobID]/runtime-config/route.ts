@@ -53,7 +53,7 @@ export async function PATCH(
   const CONTENT_OR_STYLE_VALUES = ['balanced', 'content', 'style', 'gaussian', 'gaussian_bimodal', 'fixed_cycle'] as const;
   const TIMESTEP_TYPE_VALUES = ['sigmoid', 'linear', 'shift', 'flux_shift', 'turbo_prior'] as const;
   const TIMESTEP_WEIGHTING_VALUES = ['none', 'weighted', 'gaussian', 'gaussian_bimodal'] as const;
-  const WEIGHT_DECAY_MODE_VALUES = ['update_rms', 'param_rms', 'absolute'] as const;
+  const WEIGHT_DECAY_MODE_VALUES = ['update_rms', 'param_rms', 'absolute', 'constant'] as const;
 
   const data: { runtime_linear_alpha?: number; runtime_lr?: number; runtime_gaussian_mean?: number; runtime_gaussian_std?: number; runtime_gaussian_mean_2?: number; runtime_gaussian_std_2?: number; runtime_fixed_cycle_timesteps?: string; runtime_fixed_cycle_seed?: number | null; runtime_fixed_cycle_weight_peak_timesteps?: string | null; runtime_fixed_cycle_weight_sigma?: number; runtime_turbo_prior_steps?: number; runtime_turbo_t_jitter?: number; runtime_turbo_teacher_weight?: boolean; runtime_weight_decay?: number; runtime_weight_decay_increment?: number; runtime_weight_decay_mode?: string; runtime_beta1?: number | null; runtime_beta2?: number; runtime_content_or_style?: string; runtime_timestep_type?: string; runtime_timestep_weighting?: string; runtime_network_weights?: string; runtime_dataset_num_repeats?: string; runtime_prompts?: string; runtime_batch_size?: number; runtime_gradient_accumulation?: number; runtime_save_every?: number; runtime_sample_every?: number; runtime_warmup_steps?: number; runtime_warmup_boost?: number; runtime_scale_lr_by_index?: boolean; runtime_scale_lr_mean?: number; runtime_scale_lr_std?: number; runtime_scale_lr_mask?: string; runtime_min_snr_gamma?: number; runtime_debug?: boolean } = {};
 
@@ -241,7 +241,7 @@ export async function PATCH(
   if (weightDecayMode !== undefined) {
     if (typeof weightDecayMode !== 'string' || !WEIGHT_DECAY_MODE_VALUES.includes(weightDecayMode)) {
       return NextResponse.json(
-        { error: 'weight_decay_mode must be one of: update_rms, param_rms, absolute' },
+        { error: `weight_decay_mode must be one of: ${WEIGHT_DECAY_MODE_VALUES.join(', ')}` },
         { status: 400 }
       );
     }
