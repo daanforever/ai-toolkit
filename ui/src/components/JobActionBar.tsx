@@ -1,12 +1,13 @@
 'use client';
 
 import Link from 'next/link';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { useRouter } from 'next/navigation';
 import { Eye, Trash2, Pen, Play, Pause, Cog, X, RotateCcw, Eraser, ChevronsUp, ChevronsDown, Undo2 } from 'lucide-react';
 import { Button } from '@headlessui/react';
 import { openConfirm } from '@/components/ConfirmModal';
 import { Job } from '@prisma/client';
-import { startJob, stopJob, deleteJob, getAvaliableJobActions, markJobAsStopped, resetJob, clearSamplesAndLossLog, adjustJobLr, getJobConfig } from '@/utils/jobs';
+import { startJob, stopJob, deleteJob, cloneJob, getAvaliableJobActions, markJobAsStopped, resetJob, clearSamplesAndLossLog, adjustJobLr, getJobConfig } from '@/utils/jobs';
 import { apiClient } from '@/utils/api';
 import { startQueue } from '@/utils/queue';
 import { Menu, MenuButton, MenuItem, MenuItems } from '@headlessui/react';
@@ -42,6 +43,8 @@ export default function JobActionBar({
   showLrScale = false,
   showExtensionActions = false,
 }: JobActionBarProps) {
+  const router = useRouter();
+  const cloneBusy = useRef(false);
   const { canStart, canStop, canDelete, canEdit, canRemoveFromQueue, canReset } = getAvaliableJobActions(job);
   const [lrScaleBusy, setLrScaleBusy] = useState(false);
   const [lrDeltaInput, setLrDeltaInput] = useState('0.0001');
@@ -284,9 +287,36 @@ export default function JobActionBar({
         </MenuButton>
         <MenuItems anchor="bottom" className="bg-gray-900 border border-gray-700 rounded shadow-lg w-48 px-2 py-2 mt-4">
           <MenuItem>
-            <Link href={`/jobs/new?cloneId=${job.id}`} className="cursor-pointer px-4 py-1 hover:bg-gray-800 rounded block">
+            <div
+              className="cursor-pointer px-4 py-1 hover:bg-gray-800 rounded"
+              onClick={() => {
+                if (cloneBusy.current) return;
+                const steadyTraining = job.status === 'running' && job.info === 'Training';
+                const message = `Copy the entire output folder of "${job.name}"? The new name is chosen automatically: a trailing number is incremented, otherwise the next free _01, _02, … suffix is used. The original job is left unchanged.`;
+                openConfirm({
+                  title: 'Clone Job',
+                  message: steadyTraining
+                    ? message
+                    : `${message} If training is still writing files, the copy can contain an unfinished checkpoint.`,
+                  type: steadyTraining ? 'info' : 'warning',
+                  confirmText: 'Clone',
+                  onConfirm: async () => {
+                    if (cloneBusy.current) return;
+                    cloneBusy.current = true;
+                    try {
+                      const created = await cloneJob(job.id);
+                      router.push(`/jobs/${created.id}`);
+                    } catch (error) {
+                      alert(error instanceof Error ? error.message : 'Failed to clone job');
+                    } finally {
+                      cloneBusy.current = false;
+                    }
+                  },
+                });
+              }}
+            >
               Clone Job
-            </Link>
+            </div>
           </MenuItem>
           <MenuItem>
             <div

@@ -1,3 +1,4 @@
+import axios from 'axios';
 import { JobConfig } from '@/types';
 import { Job } from '@prisma/client';
 import { apiClient } from '@/utils/api';
@@ -33,6 +34,21 @@ export const stopJob = (jobID: string) => {
       });
   });
 };
+
+export async function cloneJob(jobID: string): Promise<{ id: string }> {
+  try {
+    const res = await apiClient.post<{ id: string }>(`/api/jobs/${jobID}/clone`);
+    return res.data;
+  } catch (error) {
+    if (axios.isAxiosError(error)) {
+      const message = error.response?.data?.error;
+      if (typeof message === 'string' && message.length > 0) {
+        throw new Error(message);
+      }
+    }
+    throw new Error('Failed to clone job');
+  }
+}
 
 export const deleteJob = (jobID: string) => {
   return new Promise<void>((resolve, reject) => {
