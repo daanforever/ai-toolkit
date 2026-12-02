@@ -257,6 +257,9 @@ class PeftNetwork(ToolkitNetworkMixin, nn.Module):
         self.network_type = network_type.lower()
         if self.network_type not in ("peft", "peft_dora"):
             raise ValueError(f"PeftNetwork does not support network_type={network_type!r}")
+        from toolkit.lora_special import read_use_rslora
+
+        self.use_rslora = read_use_rslora(network_config, self.network_type)
         self.is_dora = self.network_type == "peft_dora"
         self.is_transformer = is_transformer
         self.is_pixart = is_pixart
@@ -299,6 +302,7 @@ class PeftNetwork(ToolkitNetworkMixin, nn.Module):
             target_modules=target_modules,
             bias="none",
             use_dora=self.is_dora,
+            use_rslora=self.use_rslora,
             # Do not specify task_type: the DiT is not a transformers ModelMixin.
         )
 
@@ -341,6 +345,7 @@ class PeftNetwork(ToolkitNetworkMixin, nn.Module):
                 target_modules=te_target,
                 bias="none",
                 use_dora=self.is_dora,
+                use_rslora=self.use_rslora,
             )
             self.te_peft_model = get_peft_model(text_encoder, te_config)
 

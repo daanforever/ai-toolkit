@@ -155,9 +155,17 @@ class ExtractableModuleMixin:
         if self.org_module[0].bias is not None and self.lora_up.bias is not None:
             self.lora_up.bias.data = self.org_module[0].bias.data.clone().detach()
 
-        # set up alphas
-        self.alpha = (self.alpha * 0) + down_weight.shape[0]
-        self.scale = self.alpha / self.lora_dim
+        # set up alphas. rsLoRA stores alpha * sqrt(rank) so alpha / rank
+        # still equals the branch multiplier. The non-rsLoRA path is unchanged.
+        if getattr(self, "use_rslora", False):
+            from toolkit.lora_special import lora_effective_alpha
+
+            stored_alpha = lora_effective_alpha(self.lora_dim, self.lora_dim, True)
+            self.alpha = (self.alpha * 0) + stored_alpha
+            self.scale = self.alpha / self.lora_dim
+        else:
+            self.alpha = (self.alpha * 0) + down_weight.shape[0]
+            self.scale = self.alpha / self.lora_dim
 
         # assign them
 

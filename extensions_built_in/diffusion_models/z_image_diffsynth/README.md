@@ -147,6 +147,22 @@ Shrinkage stops for a pair once `rms(A) <= rms(B)`. B is not modified. The check
 
 This default is on for existing configs that do not set the key. Set `0` to keep the previous update. Contract and logs: `docs/stable-LoRA/README.md`.
 
+## `use_rslora`
+
+`network.network_kwargs.use_rslora` (default `false` when the key is omitted). `true` multiplies the LoRA branch by `alpha / sqrt(rank)` instead of `alpha / rank`.
+
+Supported types: `lora`, `peft`, `peft_dora`. The value must be a bool. `lokr`, `lorm`, and native `dora` raise `ValueError` when the flag is `true`.
+
+`linear_alpha: 0` still means "alpha equals rank". With rsLoRA the multiplier is then `sqrt(rank)`, the same rule PEFT uses.
+
+Native `lora` writes an effective alpha into the file: `alpha * sqrt(rank)` with the flag, otherwise `alpha`. A loader that does `saved_alpha / rank` recovers the training multiplier. The buffer is float32 in both modes; without the flag the stored number is the same as before. After a checkpoint load, config `linear_alpha` is written back onto the modules, so an older file that stored the plain alpha does not leave the scale and the buffer out of agreement.
+
+Runtime `linear_alpha` from the UI uses the same formula on every live native LoRA network, including the sampling network. `peft` and `peft_dora` still reject that update.
+
+PEFT keeps the multiplier inside the adapter (`lora_alpha / sqrt(r)`). It does not write `alpha` into the saved file, so an external loader applies scale 1. That is the same limitation as PEFT with `alpha` different from rank.
+
+`stable_lora_shrink` only changes A and B, so it can stay on together with rsLoRA. The flag changes the effective step size, so `learning_rate` has to be chosen again.
+
 ## Tests
 
 - `test_scheduler_dynamic_shifting.py` — `use_dynamic_shifting` scheduler config and per-resolution timesteps.
@@ -160,3 +176,4 @@ This default is on for existing configs that do not set the key. Set `0` to keep
 - `testing/test_gaussian_full.py` — regression with `use_diffsynth_training_loop: false` (toolkit gaussian path).
 - `test_lora_param_groups.py` — LoRA block groups (`layers_N` + `index`; refiners unindexed).
 - `test_stable_lora.py` — Stable-LoRA pairs, fp32/bf16 shrink, stop condition, resume flags, hook placement.
+- `test_rslora.py` — `use_rslora` scale for `lora`, `peft`, and `peft_dora`, saved alpha, runtime `linear_alpha`, save/load.

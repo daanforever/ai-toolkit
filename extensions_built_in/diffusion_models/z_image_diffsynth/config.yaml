@@ -21,6 +21,8 @@ config:
         lokr_full_rank: false
         lokr_factor: -1
         network_kwargs:
+          # Rank-stabilized LoRA. true: scale = alpha / sqrt(rank). false: alpha / rank.
+          use_rslora: false
           # Percent to shrink LoRA A each optimizer step. 0 disables. Omitted means 0.1.
           stable_lora_shrink: 0.1
           ignore_if_contains:

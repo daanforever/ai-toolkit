@@ -31,6 +31,58 @@ if TYPE_CHECKING:
 
 RE_UPDOWN = re.compile(r"(up|down)_blocks_(\d+)_(resnets|upsamplers|downsamplers|attentions)_(\d+)_")
 
+# Rank-stabilized LoRA (rsLoRA) is alpha / sqrt(rank). These network types
+# honor network_kwargs["use_rslora"]. Anything else raises when the flag is true.
+_RSLORA_NETWORK_TYPES = frozenset({"lora", "peft", "peft_dora"})
+
+
+def lora_scale(alpha, rank, use_rslora: bool) -> float:
+    """LoRA branch multiplier. rsLoRA uses alpha / sqrt(rank); otherwise alpha / rank."""
+    alpha_value = float(alpha)
+    rank_value = float(rank)
+    if use_rslora:
+        return alpha_value / math.sqrt(rank_value)
+    return alpha_value / rank_value
+
+
+def lora_effective_alpha(alpha, rank, use_rslora: bool) -> float:
+    """Alpha written into the checkpoint so external loaders (alpha / rank) match lora_scale.
+
+    Without rsLoRA this is ``alpha``. With rsLoRA it is ``alpha * sqrt(rank)``.
+    """
+    if use_rslora:
+        return float(alpha) * math.sqrt(float(rank))
+    return float(alpha)
+
+
+def read_use_rslora(network_config, network_type: str = "lora") -> bool:
+    """Read network_kwargs['use_rslora']. Missing key is False.
+
+    The value must be a bool. True is rejected for network types that do not
+    implement rsLoRA (lokr, lorm, native dora, and the rest).
+    """
+    kwargs = None
+    if network_config is not None:
+        kwargs = getattr(network_config, "network_kwargs", None)
+    if not kwargs:
+        return False
+    if not isinstance(kwargs, dict):
+        raise ValueError(
+            "network_kwargs must be a dict to read use_rslora, "
+            f"got {type(kwargs).__name__}"
+        )
+    if "use_rslora" not in kwargs:
+        return False
+    value = kwargs["use_rslora"]
+    if not isinstance(value, bool):
+        raise ValueError(f"use_rslora must be a bool, got {value!r}")
+    if value and str(network_type or "").lower() not in _RSLORA_NETWORK_TYPES:
+        raise ValueError(
+            "use_rslora is not supported for network type "
+            f"{network_type!r}; supported types are lora, peft, peft_dora"
+        )
+    return value
+
 
 # diffusers specific stuff
 LINEAR_MODULES = [
@@ -119,9 +171,26 @@ class LoRAModule(ToolkitModuleMixin, ExtractableModuleMixin, torch.nn.Module):
 
         if type(alpha) == torch.Tensor:
             alpha = alpha.detach().float().numpy()  # without casting, bf16 causes error
+        # alpha 0 or None means "no scaling" in the classic formula: alpha becomes rank.
+        # rsLoRA then uses rank / sqrt(rank) = sqrt(rank), matching PEFT.
         alpha = self.lora_dim if alpha is None or alpha == 0 else alpha
-        self.scale = alpha / self.lora_dim
-        self.register_buffer("alpha", torch.tensor(alpha))  # 定数として扱える
+        use_rslora = False
+        if network is not None:
+            use_rslora = read_use_rslora(
+                getattr(network, "network_config", None),
+                getattr(network, "network_type", "lora"),
+            )
+        self.use_rslora = use_rslora
+        self.scale = lora_scale(alpha, self.lora_dim, use_rslora)
+        # Float buffer in both modes so runtime fill_ can store a fractional
+        # effective alpha. Without rsLoRA the stored value is still `alpha`.
+        self.register_buffer(
+            "alpha",
+            torch.tensor(
+                lora_effective_alpha(alpha, self.lora_dim, use_rslora),
+                dtype=torch.float32,
+            ),
+        )
 
         init_lora_weights = None
         nk = {}
@@ -359,6 +428,8 @@ class LoRASpecialNetwork(ToolkitNetworkMixin, LoRANetwork):
             self.module_class = LokrModule
             module_class = LokrModule
         self.network_config: NetworkConfig = kwargs.get("network_config", None)
+        # Reject use_rslora on lokr/lorm/dora before any module is built.
+        self.use_rslora = read_use_rslora(self.network_config, self.network_type)
         self.ephemeral_lora = ephemeral_lora
         self.deferred_lora_init = deferred_lora_init
         if deferred_lora_init and not ephemeral_lora:

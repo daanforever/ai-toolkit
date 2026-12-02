@@ -4,7 +4,10 @@ import math
 import os
 import sqlite3
 
+import torch
+
 from toolkit.extension import Extension
+from toolkit.lora_special import lora_effective_alpha, lora_scale
 from toolkit.print import print_acc
 from extensions_built_in.sd_trainer.DiffusionTrainer import DiffusionTrainer
 from extensions_built_in.sd_trainer.SDTrainer import batch_num_samples
@@ -492,12 +495,19 @@ class ZImageDiffSynthTrainer(DiffusionTrainer):
                 raise ValueError("runtime linear_alpha: network has no unet_loras")
         for network in networks:
             for module in network.unet_loras:
-                module.alpha.fill_(value)
-                module.scale = value / module.lora_dim
+                use_rslora = bool(getattr(module, "use_rslora", False))
+                module.scale = lora_scale(value, module.lora_dim, use_rslora)
+                module.alpha.fill_(
+                    lora_effective_alpha(value, module.lora_dim, use_rslora)
+                )
             network.alpha = value
 
     def _linear_alpha_matches(self, value: int) -> bool:
-        """True when every live LoRA network already has this alpha and scale."""
+        """True when every live LoRA network already has this alpha and scale.
+
+        The alpha buffer stores the effective alpha (``scale * rank``), which
+        equals ``value`` only when rsLoRA is off.
+        """
         networks = self._linear_alpha_networks()
         if not networks:
             return False
@@ -510,9 +520,13 @@ class ZImageDiffSynthTrainer(DiffusionTrainer):
             if not modules:
                 return False
             for module in modules:
-                if int(module.alpha.item()) != value:
+                use_rslora = bool(getattr(module, "use_rslora", False))
+                if module.scale != lora_scale(value, module.lora_dim, use_rslora):
                     return False
-                if module.scale != value / module.lora_dim:
+                expected = lora_effective_alpha(value, module.lora_dim, use_rslora)
+                stored = torch.empty((), dtype=module.alpha.dtype, device=module.alpha.device)
+                stored.fill_(expected)
+                if not torch.equal(module.alpha.reshape(()), stored):
                     return False
         return True
 
