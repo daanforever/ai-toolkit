@@ -58,11 +58,13 @@ class Adafactor(torch.optim.Optimizer):
             ``momentum_gain``, etc.) live on ``param_groups``. Generic param/grad/Δp
             RMS metrics are collected outside via ``OptimizerStepMetrics``.
         weight_decay (`float`, *optional*, defaults to 0.0):
-            Weight decay (L2 penalty)
+            Weight decay (L2 penalty). On resume this constructor value is kept when
+            `weight_decay_increment` is ``0`` or ``None``. A non-zero increment keeps
+            the checkpoint value, which `step()` has accumulated.
         weight_decay_increment (`float`, *optional*, defaults to 0.0):
             Value added to `weight_decay` once per optimizer step (applied after step updates,
             so it takes effect starting from the next step). After each increment,
-            `weight_decay` is clamped to `[0, 1]`.
+            `weight_decay` is clamped to `[0, 1]`. ``0`` or ``None`` adds nothing.
         weight_decay_mode (`str`, *optional*, defaults to `"absolute"`):
             Weight decay mode: `"update_rms"` uses update RMS, `"param_rms"` uses parameter RMS,
             `"absolute"` uses decoupled factor `(1 - weight_decay * lr)`,
@@ -647,6 +649,8 @@ class Adafactor(torch.optim.Optimizer):
             for key in config_keys:
                 if key in group:
                     cfg[key] = group[key]
+            if "weight_decay" in group:
+                cfg["weight_decay"] = group["weight_decay"]
             current_group_configs.append(cfg)
 
         sd = dict(state_dict)  # do not mutate caller
@@ -657,14 +661,22 @@ class Adafactor(torch.optim.Optimizer):
         # Reapply current run config with per-group priority over checkpoint values.
         for idx, group in enumerate(self.param_groups):
             current_cfg = current_group_configs[idx] if idx < len(current_group_configs) else {}
-            # weight_decay is step-accumulated; preserve checkpointed value on resume.
-            if "weight_decay" in self.defaults:
-                group.setdefault("weight_decay", self.defaults["weight_decay"])
             for key in config_keys:
                 if key in current_cfg:
                     group[key] = current_cfg[key]
                 elif key in self.defaults:
                     group.setdefault(key, self.defaults[key])
+            # A non-zero increment accumulates weight_decay across steps, so resume
+            # keeps the checkpoint total. Zero or None means the constructor value.
+            increment = group.get("weight_decay_increment", 0.0)
+            if (
+                self._weight_decay_increment_is_static(increment)
+                or "weight_decay" not in group
+            ):
+                if "weight_decay" in current_cfg:
+                    group["weight_decay"] = current_cfg["weight_decay"]
+                elif "weight_decay" in self.defaults:
+                    group["weight_decay"] = self.defaults["weight_decay"]
             group["eps"] = self._normalize_eps(group.get("eps", self._eps), fallback_eps1=self._eps[1])
             group.pop("instability_score", None)
             group.pop("emergency_brake", None)
@@ -673,6 +685,11 @@ class Adafactor(torch.optim.Optimizer):
             group.pop("gns", None)
 
         self._migrate_optimizer_state_buffers()
+
+    @staticmethod
+    def _weight_decay_increment_is_static(increment) -> bool:
+        """True when weight decay is the constructor value, not a running total."""
+        return increment is None or float(increment) == 0.0
 
     @classmethod
     def _validate_weight_decay_mode(cls, value: str) -> str:
@@ -1714,9 +1731,12 @@ class Adafactor(torch.optim.Optimizer):
                 )
 
             self._commit_deferred_param_scalars(deferred)
+            increment = group.get("weight_decay_increment", 0.0)
+            if increment is None:
+                increment = 0.0
             group["weight_decay"] = max(
                 0.0,
-                min(1.0, group.get("weight_decay", 0.0) + group.get("weight_decay_increment", 0.0)),
+                min(1.0, group.get("weight_decay", 0.0) + increment),
             )
             self._finalize_group_step_metrics(group, metrics)
 

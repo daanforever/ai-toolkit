@@ -101,8 +101,8 @@ def test_step_closure_runs_with_grad_enabled():
     assert torch.all(p < before)
 
 
-def test_load_state_dict_uses_config_priority_except_accumulated_weight_decay():
-    """Resume behavior: config wins for static params; checkpoint wins for accumulated weight_decay."""
+def test_load_state_dict_uses_constructor_weight_decay_when_increment_is_static():
+    """Increment 0 or None: constructor weight_decay wins over the checkpoint."""
     p1 = torch.nn.Parameter(torch.ones(2))
     p2 = torch.nn.Parameter(torch.ones(2))
     opt_src = Adafactor(
@@ -114,6 +114,7 @@ def test_load_state_dict_uses_config_priority_except_accumulated_weight_decay():
         scale_parameter=False,
         beta1=None,
         weight_decay=0.0,  # per-group values above should win
+        weight_decay_increment=0.05,
     )
     state = opt_src.state_dict()
 
@@ -128,16 +129,53 @@ def test_load_state_dict_uses_config_priority_except_accumulated_weight_decay():
         scale_parameter=False,
         beta1=None,
         weight_decay=0.0,  # per-group values above should win
+        weight_decay_increment=0.0,
     )
     expected_relative = [g["relative_step"] for g in opt_dst.param_groups]
     expected_warmup = [g["warmup_init"] for g in opt_dst.param_groups]
-    expected_wd = [g["weight_decay"] for g in opt_src.param_groups]
+    expected_wd = [g["weight_decay"] for g in opt_dst.param_groups]
 
     opt_dst.load_state_dict(state)
 
     assert [g["relative_step"] for g in opt_dst.param_groups] == expected_relative
     assert [g["warmup_init"] for g in opt_dst.param_groups] == expected_warmup
     assert [g["weight_decay"] for g in opt_dst.param_groups] == expected_wd
+
+
+def test_load_state_dict_keeps_checkpoint_weight_decay_when_increment_is_nonzero():
+    """Non-zero increment: checkpoint weight_decay wins, including per-group values."""
+    p1 = torch.nn.Parameter(torch.ones(2))
+    p2 = torch.nn.Parameter(torch.ones(2))
+    opt_src = Adafactor(
+        [
+            {"params": [p1], "weight_decay": 0.2},
+            {"params": [p2], "weight_decay": 0.3},
+        ],
+        lr=1e-3,
+        scale_parameter=False,
+        beta1=None,
+        weight_decay=0.0,
+        weight_decay_increment=0.05,
+    )
+    state = opt_src.state_dict()
+
+    q1 = torch.nn.Parameter(torch.ones(2))
+    q2 = torch.nn.Parameter(torch.ones(2))
+    opt_dst = Adafactor(
+        [
+            {"params": [q1], "weight_decay": 0.01},
+            {"params": [q2], "weight_decay": 0.02},
+        ],
+        lr=1e-3,
+        scale_parameter=False,
+        beta1=None,
+        weight_decay=0.0,
+        weight_decay_increment=0.01,
+    )
+    opt_dst.load_state_dict(state)
+
+    assert [g["weight_decay"] for g in opt_dst.param_groups] == pytest.approx([0.2, 0.3])
+    assert all(g["weight_decay_increment"] == pytest.approx(0.01) for g in opt_dst.param_groups)
 
 
 def test_get_lr_none_uses_base_lr_one():

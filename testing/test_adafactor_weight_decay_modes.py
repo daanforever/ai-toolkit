@@ -170,6 +170,56 @@ def test_get_weight_decay_returns_current_value():
     assert opt.get_weight_decay() == pytest.approx(0.123)
 
 
+def test_load_state_dict_uses_constructor_weight_decay_when_increment_is_zero():
+    opt, param = _make_opt("absolute", lr=0.2, wd=0.1, wd_increment=0.05)
+    param.grad = torch.zeros_like(param)
+    opt.step()
+    param.grad = torch.zeros_like(param)
+    opt.step()
+    assert opt.get_weight_decay() == pytest.approx(0.2)
+
+    state = opt.state_dict()
+    opt2, _ = _make_opt("absolute", lr=0.2, wd=0.07, wd_increment=0.0)
+    opt2.load_state_dict(state)
+    assert opt2.get_weight_decay() == pytest.approx(0.07)
+    assert opt2.param_groups[0]["weight_decay_increment"] == pytest.approx(0.0)
+
+
+def test_load_state_dict_uses_constructor_weight_decay_when_increment_is_none():
+    param = torch.nn.Parameter(torch.ones(4, dtype=torch.float32))
+    opt = Adafactor(
+        [param],
+        lr=0.2,
+        relative_step=False,
+        scale_parameter=False,
+        warmup_init=False,
+        beta1=None,
+        weight_decay=0.2,
+        weight_decay_increment=0.05,
+        weight_decay_mode="absolute",
+    )
+    state = opt.state_dict()
+
+    param2 = torch.nn.Parameter(torch.ones(4, dtype=torch.float32))
+    opt2 = Adafactor(
+        [param2],
+        lr=0.2,
+        relative_step=False,
+        scale_parameter=False,
+        warmup_init=False,
+        beta1=None,
+        weight_decay=0.04,
+        weight_decay_increment=None,
+        weight_decay_mode="absolute",
+    )
+    opt2.load_state_dict(state)
+    assert opt2.get_weight_decay() == pytest.approx(0.04)
+
+    param2.grad = torch.zeros_like(param2)
+    opt2.step()
+    assert opt2.get_weight_decay() == pytest.approx(0.04)
+
+
 def test_load_state_dict_preserves_accumulated_weight_decay_from_checkpoint():
     opt, param = _make_opt("absolute", lr=0.2, wd=0.1, wd_increment=0.05)
     param.grad = torch.zeros_like(param)
