@@ -603,8 +603,9 @@ class ToolkitNetworkMixin:
             return
         
         if os.path.splitext(file)[1] == ".safetensors":
-            from safetensors.torch import save_file
-            save_file(save_dict, file, metadata)
+            from toolkit.lora_heatmap import save_lora_checkpoint
+
+            save_lora_checkpoint(save_dict, file, metadata, self)
         else:
             torch.save(save_dict, file)
 

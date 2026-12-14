@@ -31,7 +31,11 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import sys
+import tempfile
+import uuid
+from collections import OrderedDict
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -41,6 +45,14 @@ if _REPO_ROOT not in sys.path:
 import torch
 from safetensors import SafetensorError, safe_open
 
+from toolkit.lora_base_norms import (
+    BaseNormSnapshot,
+    ProjectionNorm,
+    norm_eps,
+    resolve_base_snapshot,
+    stem_alias,
+    underscore_module_alias,
+)
 from toolkit.lora_block_index import parse_lora_row_col as _parse_row_col
 from toolkit.lora_block_index import row_sort_key as _row_sort_key
 
@@ -74,6 +86,12 @@ _WRAPPER_PREFIXES = (
     "_inner_dit.",
 )
 _SUPPORTED_ARCH = frozenset({"zimage", "zimage_diffsynth"})
+HEATMAP_SCHEMA = 1
+HEATMAP_ID_KEY = "aitk_heatmap_id"
+HEATMAP_DIR = ".heatmaps"
+_HEATMAP_ID_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+_MAX_HEADER_BYTES = 8_000_000
+_SCALE_TYPES = frozenset({"lora", "peft"})
 
 Cell = Tuple[Optional[float], Optional[float], Optional[float], Optional[float]]
 ScaleSpec = Tuple[float, bool]
@@ -299,7 +317,12 @@ def _training_step(metadata: Optional[dict]) -> Tuple[Optional[int], Optional[in
     raw = metadata.get("training_info")
     if raw is None or raw == "":
         return None, None
-    info = json.loads(raw)
+    if isinstance(raw, str):
+        info = json.loads(raw)
+    elif isinstance(raw, dict):
+        info = raw
+    else:
+        raise ValueError("training_info metadata is not an object")
     if not isinstance(info, dict):
         raise ValueError("training_info metadata is not an object")
     step = info.get("step")
@@ -507,6 +530,62 @@ def _ordered_modules(grouped: Mapping[str, Mapping[str, str]]) -> Tuple[List[str
     return rows, cols, cells
 
 
+def _score_modules(
+    keys: Sequence[str],
+    get_tensor,
+    scale_spec: Optional[Mapping[str, object]],
+    metadata: Optional[dict],
+    file_info: dict,
+) -> dict:
+    _reject_unsupported(keys)
+    spec = parse_scale_spec(scale_spec)
+    grouped = _group_keys(keys)
+    rows, cols, cells = _ordered_modules(grouped)
+    row_index = {row: index for index, row in enumerate(rows)}
+    col_index = {col: index for index, col in enumerate(cols)}
+    matrices = {name: _blank(rows, cols) for name in METRIC_NAMES}
+    for (row, col), module in cells.items():
+        parts = grouped[module]
+        metrics = _module_metrics(
+            get_tensor(parts["down"]),
+            get_tensor(parts["up"]),
+            get_tensor(parts["alpha"]) if "alpha" in parts else None,
+            str(parts.get("spelling", "downup")),
+            spec,
+        )
+        i = row_index[row]
+        j = col_index[col]
+        for name, value in zip(METRIC_NAMES, metrics):
+            matrices[name][i][j] = value
+    step, epoch = _training_step(metadata)
+    return {
+        "file": {
+            "filename": file_info["filename"],
+            "path": file_info["path"],
+            "mtime_ms": file_info["mtime_ms"],
+            "step": step,
+            "epoch": epoch,
+        },
+        "rows": rows,
+        "cols": cols,
+        "metrics": matrices,
+    }
+
+
+def score_lora_tensors(
+    tensors: Mapping[str, torch.Tensor],
+    scale_spec: Optional[Mapping[str, object]] = None,
+    metadata: Optional[dict] = None,
+    *,
+    filename: str = "",
+    path: str = "",
+    mtime_ms: int = 0,
+) -> dict:
+    """Score an in-memory LoRA state dict. ``scale_spec`` applies only to A/B modules without alpha."""
+    file_info = {"filename": filename, "path": path, "mtime_ms": mtime_ms}
+    return _score_modules(list(tensors.keys()), tensors.__getitem__, scale_spec, metadata, file_info)
+
+
 def compute_lora_heatmap(path: str, scale_spec: Optional[Mapping[str, object]] = None) -> dict:
     """Read ``path`` and return rows, columns, metrics, and file metadata.
 
@@ -517,44 +596,15 @@ def compute_lora_heatmap(path: str, scale_spec: Optional[Mapping[str, object]] =
     """
     if not os.path.isfile(path):
         raise FileNotFoundError(path)
-    spec = parse_scale_spec(scale_spec)
-
     with safe_open(path, framework="pt", device="cpu") as handle:
         keys = list(handle.keys())
-        _reject_unsupported(keys)
         metadata = handle.metadata()
-        grouped = _group_keys(keys)
-        rows, cols, cells = _ordered_modules(grouped)
-        row_index = {row: index for index, row in enumerate(rows)}
-        col_index = {col: index for index, col in enumerate(cols)}
-        matrices = {name: _blank(rows, cols) for name in METRIC_NAMES}
-        for (row, col), module in cells.items():
-            parts = grouped[module]
-            metrics = _module_metrics(
-                handle.get_tensor(parts["down"]),
-                handle.get_tensor(parts["up"]),
-                handle.get_tensor(parts["alpha"]) if "alpha" in parts else None,
-                str(parts.get("spelling", "downup")),
-                spec,
-            )
-            i = row_index[row]
-            j = col_index[col]
-            for name, value in zip(METRIC_NAMES, metrics):
-                matrices[name][i][j] = value
-        step, epoch = _training_step(metadata)
-
-    return {
-        "file": {
+        file_info = {
             "filename": os.path.basename(path),
             "path": os.path.abspath(path),
             "mtime_ms": int(os.path.getmtime(path) * 1000),
-            "step": step,
-            "epoch": epoch,
-        },
-        "rows": rows,
-        "cols": cols,
-        "metrics": matrices,
-    }
+        }
+        return _score_modules(keys, handle.get_tensor, scale_spec, metadata, file_info)
 
 
 def _expected_shape(handle, down_key: str, up_key: str) -> Tuple[int, int]:
@@ -658,6 +708,299 @@ def compute_base_norms(path: str, spec: Mapping[str, object]) -> dict:
         "base_norm": base_norm,
         "base_rms": base_rms,
     }
+
+
+def relative_percent(frobenius: Optional[float], base_norm: Optional[float]) -> Optional[float]:
+    """``100 * ||dW||_F / ||W||_F``. Zero update with a usable base is ``0``."""
+    if frobenius is None or base_norm is None:
+        return None
+    if not math.isfinite(frobenius) or not math.isfinite(base_norm) or not base_norm > norm_eps():
+        return None
+    value = (100.0 * frobenius) / base_norm
+    return value if math.isfinite(value) else None
+
+
+def scale_spec_from_network(network: object) -> Optional[dict]:
+    """Alpha and rsLoRA flag for A/B modules that do not store alpha. Native alpha ignores this."""
+    config = getattr(network, "network_config", None) if network is not None else None
+    if config is None:
+        return None
+    net_type = str(getattr(config, "type", "") or "").lower()
+    if net_type not in _SCALE_TYPES:
+        return None
+    alpha = getattr(config, "linear_alpha", None)
+    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not math.isfinite(float(alpha)) or float(alpha) < 0:
+        return None
+    kwargs = getattr(config, "network_kwargs", None) or {}
+    if not isinstance(kwargs, dict):
+        return None
+    use_rslora = False
+    if "use_rslora" in kwargs:
+        if not isinstance(kwargs["use_rslora"], bool):
+            return None
+        use_rslora = kwargs["use_rslora"]
+    return {"alpha": float(alpha), "use_rslora": use_rslora}
+
+
+def _alias_index(snapshot: BaseNormSnapshot) -> Dict[str, List[ProjectionNorm]]:
+    """Captured stems grouped by their underscore form. Two stems can share one alias."""
+    grouped: Dict[str, List[ProjectionNorm]] = {}
+    for stem, record in snapshot.norms.items():
+        grouped.setdefault(stem_alias(stem), []).append(record)
+    return grouped
+
+
+def _consider_record(record: ProjectionNorm, shape: Tuple[int, int], hits: List[ProjectionNorm]) -> None:
+    if record.ambiguous or (record.out_features, record.in_features) == shape:
+        hits.append(record)
+
+
+def _lookup_projection(
+    module: str,
+    shape: Tuple[int, int],
+    snapshot: BaseNormSnapshot,
+    aliases: Mapping[str, Sequence[ProjectionNorm]],
+) -> Optional[ProjectionNorm]:
+    hits: List[ProjectionNorm] = []
+    seen = set()
+    for key in base_key_candidates(module):
+        if not key.endswith(".weight"):
+            continue
+        stem = key[: -len(".weight")]
+        if stem in seen:
+            continue
+        seen.add(stem)
+        record = snapshot.norms.get(stem)
+        if record is None:
+            continue
+        _consider_record(record, shape, hits)
+    alias = underscore_module_alias(module)
+    if alias is not None:
+        for record in aliases.get(alias, ()):
+            if id(record) in seen:
+                continue
+            seen.add(id(record))
+            _consider_record(record, shape, hits)
+    usable = [item for item in hits if not item.ambiguous]
+    if len(hits) == 1 and len(usable) == 1:
+        return usable[0]
+    return None
+
+
+def _recognized_projection(
+    module: str,
+    shape: Tuple[int, int],
+    snapshot: BaseNormSnapshot,
+    aliases: Mapping[str, Sequence[ProjectionNorm]],
+) -> bool:
+    for key in base_key_candidates(module):
+        if not key.endswith(".weight"):
+            continue
+        record = snapshot.norms.get(key[: -len(".weight")])
+        if record is None:
+            continue
+        if record.ambiguous or (record.out_features, record.in_features) == shape:
+            return True
+    alias = underscore_module_alias(module)
+    if alias is None:
+        return False
+    for record in aliases.get(alias, ()):
+        if record.ambiguous or (record.out_features, record.in_features) == shape:
+            return True
+    return False
+
+
+def attach_cached_base(payload: dict, tensors: Mapping[str, torch.Tensor], snapshot: BaseNormSnapshot) -> dict:
+    """Add ``relative_update`` and ``base_rms`` from norms captured at model load."""
+    rows = payload["rows"]
+    cols = payload["cols"]
+    result = dict(payload)
+    metrics = dict(payload["metrics"])
+    result["metrics"] = metrics
+    result["base"] = snapshot.as_meta()
+    blank = _blank(rows, cols)
+    if snapshot.error:
+        metrics["relative_update"] = blank
+        result["base_rms"] = blank
+        result["base_error"] = snapshot.error
+        return result
+    grouped = _group_keys(list(tensors.keys()))
+    _rows, _cols, cells = _ordered_modules(grouped)
+    row_index = {row: index for index, row in enumerate(rows)}
+    col_index = {col: index for index, col in enumerate(cols)}
+    base_rms = _blank(rows, cols)
+    relative = _blank(rows, cols)
+    matched = 0
+    recognized = 0
+    aliases = _alias_index(snapshot)
+    frobenius = metrics[METRIC_FROBENIUS]
+    for (row, col), module in cells.items():
+        parts = grouped[module]
+        down = tensors[parts["down"]]
+        up = tensors[parts["up"]]
+        shape = (int(up.shape[0]), int(down.shape[1]))
+        record = _lookup_projection(module, shape, snapshot, aliases)
+        i = row_index[row]
+        j = col_index[col]
+        if record is None:
+            if _recognized_projection(module, shape, snapshot, aliases):
+                recognized += 1
+            continue
+        base_rms[i][j] = record.rms
+        relative[i][j] = relative_percent(frobenius[i][j], record.frobenius)
+        matched += 1
+    metrics["relative_update"] = relative
+    result["base_rms"] = base_rms
+    result["base_error"] = None if matched or recognized else "No LoRA module matched a base weight"
+    return result
+
+
+def read_safetensors_header(path: str, max_header_bytes: int = _MAX_HEADER_BYTES) -> Optional[dict]:
+    """Read the safetensors JSON header. Does not read tensor bytes."""
+    try:
+        with open(path, "rb") as handle:
+            prefix = handle.read(8)
+            if len(prefix) != 8:
+                return None
+            length = int.from_bytes(prefix, "little")
+            if length <= 0 or length > max_header_bytes:
+                return None
+            raw = handle.read(length)
+    except OSError:
+        return None
+    if len(raw) != length:
+        return None
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    return payload
+
+
+def heatmap_id_from_header(header: Mapping[str, object]) -> Optional[str]:
+    meta = header.get("__metadata__")
+    if not isinstance(meta, Mapping):
+        return None
+    value = meta.get(HEATMAP_ID_KEY)
+    if not isinstance(value, str) or _HEATMAP_ID_RE.fullmatch(value) is None:
+        return None
+    return value.lower()
+
+
+def heatmap_sidecar_path(checkpoint_path: str, save_id: str) -> str:
+    if _HEATMAP_ID_RE.fullmatch(save_id) is None:
+        raise ValueError(f"invalid heatmap id {save_id}")
+    return os.path.join(os.path.dirname(os.path.abspath(checkpoint_path)), HEATMAP_DIR, f"{save_id.lower()}.json")
+
+
+def paired_heatmap_path(checkpoint_path: str) -> Optional[str]:
+    if not os.path.isfile(checkpoint_path):
+        return None
+    header = read_safetensors_header(checkpoint_path)
+    if header is None:
+        return None
+    save_id = heatmap_id_from_header(header)
+    if save_id is None:
+        return None
+    return heatmap_sidecar_path(checkpoint_path, save_id)
+
+
+def delete_paired_heatmap(checkpoint_path: str) -> None:
+    """Remove the heatmap paired with ``checkpoint_path``. Missing files are ignored."""
+    sidecar = paired_heatmap_path(checkpoint_path)
+    if sidecar is not None and os.path.isfile(sidecar):
+        os.remove(sidecar)
+
+
+def _stringify_metadata(metadata: Optional[Mapping[str, object]], save_id: str) -> Dict[str, str]:
+    source = OrderedDict() if metadata is None else OrderedDict(metadata)
+    source[HEATMAP_ID_KEY] = save_id
+    file_meta: Dict[str, str] = {}
+    for key, value in source.items():
+        file_meta[str(key)] = value if isinstance(value, str) else json.dumps(value)
+    return file_meta
+
+
+def _atomic_json(path: str, payload: dict) -> None:
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(payload, handle, allow_nan=False)
+            handle.write("\n")
+        os.replace(tmp, path)
+    except Exception:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def _file_info(path: str) -> dict:
+    return {
+        "filename": os.path.basename(path),
+        "path": os.path.abspath(path),
+        "mtime_ms": int(os.path.getmtime(path) * 1000) if os.path.isfile(path) else 0,
+    }
+
+
+def build_heatmap_document(
+    tensors: Mapping[str, torch.Tensor],
+    metadata: Optional[dict],
+    scale_spec: Optional[Mapping[str, object]],
+    snapshot: BaseNormSnapshot,
+    path: str,
+    save_id: str,
+) -> dict:
+    """Sidecar body. Scoring failures become ``error`` and leave ``heatmap`` null."""
+    try:
+        scored = score_lora_tensors(tensors, scale_spec, metadata, **_file_info(path))
+        heatmap = attach_cached_base(scored, tensors, snapshot)
+        error = None
+    except Exception as exc:
+        # The checkpoint is already written. The sidecar keeps the scoring failure for the UI.
+        heatmap = None
+        error = str(exc)
+    return {"schema": HEATMAP_SCHEMA, "checkpoint": {"save_id": save_id}, "heatmap": heatmap, "error": error}
+
+
+def save_lora_checkpoint(
+    state_dict: Mapping[str, torch.Tensor],
+    path: str,
+    metadata: Optional[Mapping[str, object]],
+    network: object = None,
+) -> str:
+    """Write one LoRA safetensors file and its ``.heatmaps/<save-id>.json`` sidecar.
+
+    The weights write raises on failure. A heatmap scoring or sidecar failure is logged
+    and leaves the checkpoint in place.
+    """
+    from safetensors.torch import save_file
+
+    from toolkit.print import print_acc
+
+    save_id = uuid.uuid4().hex
+    file_meta = _stringify_metadata(metadata, save_id)
+    old_sidecar = paired_heatmap_path(path) if os.path.isfile(path) else None
+    save_file(dict(state_dict), path, metadata=file_meta)
+    try:
+        snapshot = resolve_base_snapshot(network)
+        document = build_heatmap_document(
+            state_dict,
+            file_meta,
+            scale_spec_from_network(network),
+            snapshot,
+            path,
+            save_id,
+        )
+        _atomic_json(heatmap_sidecar_path(path, save_id), document)
+        if old_sidecar and old_sidecar != heatmap_sidecar_path(path, save_id) and os.path.isfile(old_sidecar):
+            os.remove(old_sidecar)
+    except (OSError, ValueError, TypeError) as exc:
+        print_acc(f"Could not write LoRA heatmap for {path}: {exc}")
+    return save_id
 
 
 def _usage() -> None:

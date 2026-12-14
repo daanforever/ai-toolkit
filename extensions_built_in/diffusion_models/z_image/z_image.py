@@ -20,6 +20,7 @@ from toolkit.util.quantize import quantize, get_qtype, quantize_model
 from toolkit.util.device import safe_module_to_device
 from toolkit.memory_management import MemoryManager
 from toolkit.paths import normalize_path
+from toolkit.lora_base_norms import capture_loaded_base
 from safetensors.torch import load_file
 import safetensors
 
@@ -189,6 +190,13 @@ class ZImageModel(BaseModel):
                 subfolder=sampling_transformer_subfolder,
                 torch_dtype=dtype,
             )
+        capture_loaded_base(
+            self,
+            "sampling",
+            sampling_transformer,
+            sampling_model_path,
+            "sampling_name_or_path",
+        )
         if self.model_config.quantize:
             self.print_and_status_update("Quantizing sampling transformer")
             quantize_model(self, sampling_transformer)
@@ -220,6 +228,7 @@ class ZImageModel(BaseModel):
         transformer = ZImageTransformer2DModel.from_pretrained(
             transformer_path, subfolder=transformer_subfolder, torch_dtype=dtype
         )
+        capture_loaded_base(self, "main", transformer, model_path, "name_or_path")
         # Load assistant LoRA if specified (e.g. for ARA-style training)
         if self.model_config.assistant_lora_path is not None:
             self.load_training_adapter(transformer)

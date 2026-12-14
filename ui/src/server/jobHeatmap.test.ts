@@ -1,193 +1,149 @@
-import { EventEmitter } from 'events';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { LoadedJobConfig } from '../../cron/loadJobConfig';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { pickLatestSafetensors, readLatestLoRAHeatmap } from '@/server/jobHeatmap';
 
-const spawnMock = vi.hoisted(() => vi.fn());
+const roots: string[] = [];
 
-vi.mock('child_process', () => ({
-  spawn: (...args: unknown[]) => spawnMock(...args),
-}));
-
-import {
-  applyBaseNorms,
-  enrichmentBudget,
-  relativePercent,
-  runLoraBaseNorms,
-  selectHeatmapBase,
-} from '@/server/jobHeatmap';
-import { TOOLKIT_ROOT, resolveVenvPython } from '@/paths';
-
-function loaded(process: Record<string, unknown>, source: LoadedJobConfig['source'] = 'yaml'): LoadedJobConfig {
-  return { source, document: { config: { process: [process] } } };
-}
-
-function model(extra: Record<string, unknown> = {}) {
-  return {
-    model: {
-      name_or_path: 'D:/models/z-image',
-      arch: 'zimage',
-      ...extra,
-    },
-    network: { type: 'lora', linear_alpha: 16 },
-  };
+function tempDir(): string {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'heatmap-read-'));
+  roots.push(root);
+  return root;
 }
 
 afterEach(() => {
-  spawnMock.mockReset();
+  while (roots.length > 0) {
+    const root = roots.pop();
+    if (root) fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
-describe('selectHeatmapBase', () => {
-  it('reads a local yaml checkpoint as a verified path and keeps rsLoRA scale', () => {
-    const selection = selectHeatmapBase(
-      loaded({
-        ...model(),
-        network: { type: 'lora', linear_alpha: 16, network_kwargs: { use_rslora: true } },
-      }),
-    );
-    expect(selection.error).toBeNull();
-    expect(selection.spec?.reference).toBe('D:/models/z-image');
-    expect(selection.meta?.verified_snapshot).toBe(true);
-    expect(selection.meta?.pinned).toBe(false);
-    expect(selection.scale).toEqual({ alpha: 16, use_rslora: true });
+function writeSafetensors(file: string, keys: string[], metadata: Record<string, string> = {}): void {
+  const header: Record<string, unknown> = {};
+  if (Object.keys(metadata).length > 0) header.__metadata__ = metadata;
+  const payload = Buffer.alloc(Math.max(keys.length, 1) * 4);
+  keys.forEach((key, index) => {
+    const start = index * 4;
+    header[key] = { dtype: 'F32', shape: [1, 1], data_offsets: [start, start + 4] };
+  });
+  const json = Buffer.from(JSON.stringify(header));
+  const length = Buffer.alloc(8);
+  length.writeBigUInt64LE(BigInt(json.length));
+  fs.writeFileSync(file, Buffer.concat([length, json, payload]));
+}
+
+const loraKey = 'diffusion_model.layers.0.attention.to_q.lora_A.weight';
+
+function heatmapBody() {
+  return {
+    file: { filename: 'stored.safetensors', path: 'D:/stored.safetensors', mtime_ms: 1, step: 10, epoch: 2 },
+    rows: ['layers_0'],
+    cols: ['attention_to_q'],
+    metrics: {
+      frobenius: [[1.5]],
+      balance: [[0.2]],
+      stable_rank: [[1.1]],
+      effective_rank: [[1.4]],
+      relative_update: [[12]],
+    },
+    base_rms: [[0.4]],
+    base: {
+      reference: 'D:/models/z-image',
+      path: 'D:/models/z-image',
+      source: 'name_or_path',
+      config_source: 'loaded_weights',
+      pinned: false,
+      verified_snapshot: true,
+    },
+    base_error: null,
+  };
+}
+
+function writeSidecar(folder: string, id: string, heatmap: unknown, error: string | null = null, schema = 1): void {
+  const dir = path.join(folder, '.heatmaps');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, `${id}.json`),
+    JSON.stringify({ schema, checkpoint: { save_id: id }, heatmap, error }),
+  );
+}
+
+describe('pickLatestSafetensors', () => {
+  it('keeps the newest safetensors file even when it is not a LoRA', () => {
+    const folder = tempDir();
+    const lora = path.join(folder, 'lora.safetensors');
+    const extra = path.join(folder, 'embedding.safetensors');
+    writeSafetensors(lora, [loraKey]);
+    writeSafetensors(extra, ['emb.weight']);
+    const older = new Date('2020-01-01T00:00:00Z');
+    const newer = new Date('2024-01-01T00:00:00Z');
+    fs.utimesSync(lora, older, older);
+    fs.utimesSync(extra, newer, newer);
+    expect(pickLatestSafetensors(folder)).toBe(extra);
+  });
+});
+
+describe('readLatestLoRAHeatmap', () => {
+  it('returns none when the folder has no LoRA', () => {
+    const folder = tempDir();
+    writeSafetensors(path.join(folder, 'embedding.safetensors'), ['emb.weight']);
+    expect(readLatestLoRAHeatmap(folder)).toEqual({ kind: 'none' });
   });
 
-  it('labels an unpinned hub id as an unverified configured base', () => {
-    const selection = selectHeatmapBase(
-      loaded(model({ name_or_path: 'Tongyi-MAI/Z-Image' }), 'database'),
-    );
-    expect(selection.meta?.verified_snapshot).toBe(false);
-    expect(selection.meta?.pinned).toBe(false);
-    expect(selection.meta?.config_source).toBe('database');
-  });
-
-  it('pins a recorded revision', () => {
-    const selection = selectHeatmapBase(loaded(model({ revision: 'abc123' })));
-    expect(selection.spec?.revision).toBe('abc123');
-    expect(selection.meta?.pinned).toBe(true);
-    expect(selection.meta?.verified_snapshot).toBe(true);
-  });
-
-  it('uses the sampling checkpoint when turbo teacher training is the only base', () => {
-    const selection = selectHeatmapBase(
-      loaded({
-        model: {
-          name_or_path: 'Tongyi-MAI/Z-Image',
-          sampling_name_or_path: 'Tongyi-MAI/Z-Image-Turbo',
-          arch: 'zimage_diffsynth',
-        },
-        train: { turbo_teacher_weight: true, turbo_lora: false },
-      }),
-    );
-    expect(selection.error).toBeNull();
-    expect(selection.spec).toEqual({
-      reference: 'Tongyi-MAI/Z-Image-Turbo',
-      revision: null,
-      arch: 'zimage_diffsynth',
+  it('returns the saved map and replaces the displayed file identity', () => {
+    const folder = tempDir();
+    const id = 'a'.repeat(32);
+    const file = path.join(folder, 'renamed_000000010.safetensors');
+    writeSafetensors(file, [loraKey], { aitk_heatmap_id: id });
+    writeSidecar(folder, id, heatmapBody());
+    const result = readLatestLoRAHeatmap(folder);
+    expect(result.kind).toBe('ready');
+    if (result.kind !== 'ready') return;
+    expect(result.body.file).toMatchObject({
+      filename: 'renamed_000000010.safetensors',
+      path: file,
+      step: 10,
+      epoch: 2,
     });
-    expect(selection.meta?.source).toBe('sampling_name_or_path');
+    expect((result.body.metrics as { frobenius: number[][] }).frobenius).toEqual([[1.5]]);
   });
 
-  it('keeps the main checkpoint when turbo_lora trains that model', () => {
-    const selection = selectHeatmapBase(
-      loaded({
-        ...model({ sampling_name_or_path: 'Tongyi-MAI/Z-Image-Turbo' }),
-        train: { turbo_lora: true },
-      }),
-    );
-    expect(selection.error).toBeNull();
-    expect(selection.spec?.reference).toBe('D:/models/z-image');
-    expect(selection.meta?.source).toBe('name_or_path');
+  it('does not hide a LoRA behind a newer auxiliary file', () => {
+    const folder = tempDir();
+    const id = 'b'.repeat(32);
+    const lora = path.join(folder, 'lora.safetensors');
+    const extra = path.join(folder, 'embedding.safetensors');
+    writeSafetensors(lora, [loraKey], { aitk_heatmap_id: id });
+    writeSafetensors(extra, ['emb.weight']);
+    fs.utimesSync(lora, new Date('2020-01-01T00:00:00Z'), new Date('2020-01-01T00:00:00Z'));
+    fs.utimesSync(extra, new Date('2024-01-01T00:00:00Z'), new Date('2024-01-01T00:00:00Z'));
+    writeSidecar(folder, id, heatmapBody());
+    expect(readLatestLoRAHeatmap(folder).kind).toBe('ready');
   });
 
-  it('does not choose a base when the two turbo modes are combined', () => {
-    const selection = selectHeatmapBase(
-      loaded({
-        ...model({ sampling_name_or_path: 'Tongyi-MAI/Z-Image-Turbo' }),
-        train: { turbo_teacher_weight: true, turbo_lora: true },
-      }),
-    );
-    expect(selection.spec).toBeNull();
-    expect(selection.error).toContain('ambiguous training base');
-    expect(selection.scale).toEqual({ alpha: 16, use_rslora: false });
+  it('does not fall back to an older map when the newest LoRA has none', () => {
+    const folder = tempDir();
+    const id = 'c'.repeat(32);
+    const older = path.join(folder, 'old.safetensors');
+    const newer = path.join(folder, 'new.safetensors');
+    writeSafetensors(older, [loraKey], { aitk_heatmap_id: id });
+    writeSafetensors(newer, [loraKey]);
+    fs.utimesSync(older, new Date('2020-01-01T00:00:00Z'), new Date('2020-01-01T00:00:00Z'));
+    fs.utimesSync(newer, new Date('2024-01-01T00:00:00Z'), new Date('2024-01-01T00:00:00Z'));
+    writeSidecar(folder, id, heatmapBody());
+    expect(readLatestLoRAHeatmap(folder)).toEqual({ kind: 'missing' });
   });
 
-  it('skips base norms when an adapter changes the original weights', () => {
-    const assistant = selectHeatmapBase(loaded(model({ assistant_lora_path: 'D:/assistant.safetensors' })));
-    const recovery = selectHeatmapBase(loaded(model({ qtype: 'qfloat8|D:/ara.safetensors' })));
-    expect(assistant.error).toContain('assistant LoRA');
-    expect(recovery.error).toContain('accuracy recovery');
-    expect(assistant.scale).toEqual({ alpha: 16, use_rslora: false });
-  });
+  it('returns a saved scoring failure and rejects a mismatched id', () => {
+    const folder = tempDir();
+    const id = 'd'.repeat(32);
+    const file = path.join(folder, 'bad.safetensors');
+    writeSafetensors(file, [loraKey], { aitk_heatmap_id: id });
+    writeSidecar(folder, id, null, 'DoRA weights are not supported');
+    expect(readLatestLoRAHeatmap(folder)).toEqual({ kind: 'failed', message: 'DoRA weights are not supported' });
 
-  it('rejects an unsupported arch and an unreliable scale flag', () => {
-    const arch = selectHeatmapBase(loaded(model({ arch: 'flux' })));
-    expect(arch.error).toContain('not supported for arch flux');
-    const scale = selectHeatmapBase(
-      loaded({
-        ...model(),
-        network: { type: 'lora', linear_alpha: 4, network_kwargs: { use_rslora: 'yes' } },
-      }),
-    );
-    expect(scale.error).toBeNull();
-    expect(scale.scale).toBeNull();
-  });
-});
-
-describe('relativePercent', () => {
-  it('returns zero for a zero update and null for a missing or zero base', () => {
-    expect(relativePercent(0, 2)).toBe(0);
-    expect(relativePercent(1, 4)).toBe(25);
-    expect(relativePercent(null, 4)).toBeNull();
-    expect(relativePercent(1, 0)).toBeNull();
-    expect(relativePercent(1, 1e-13)).toBeNull();
-    expect(relativePercent(Number.NaN, 1)).toBeNull();
-  });
-
-  it('leaves the original score usable when the norm matrix does not match', () => {
-    const payload = {
-      rows: ['layers_0'],
-      cols: ['attention_to_q'],
-      metrics: { frobenius: [[2]] },
-    };
-    const merged = applyBaseNorms(
-      payload,
-      { base_error: null, base_path: 'D:/base', rows: ['layers_1'], cols: ['attention_to_q'], base_norm: [[4]], base_rms: [[1]] },
-      {
-        reference: 'D:/base',
-        source: 'name_or_path',
-        config_source: 'yaml',
-        pinned: false,
-        verified_snapshot: true,
-        path: null,
-      },
-    );
-    expect(merged.base_error).toContain('does not match');
-    expect((merged.metrics as { frobenius: number[][] }).frobenius).toEqual([[2]]);
-    expect((merged.metrics as { relative_update: null[][] }).relative_update).toEqual([[null]]);
-  });
-});
-
-describe('enrichmentBudget', () => {
-  it('reserves time to return the LoRA score', () => {
-    expect(enrichmentBudget(0)).toBe(58_000);
-    expect(enrichmentBudget(59_000)).toBe(0);
-  });
-});
-
-describe('runLoraBaseNorms', () => {
-  it('reports an enrichment timeout without waiting for the score timeout', async () => {
-    const child = new EventEmitter() as EventEmitter & {
-      stdout: EventEmitter;
-      stderr: EventEmitter;
-      kill: ReturnType<typeof vi.fn>;
-    };
-    child.stdout = new EventEmitter();
-    child.stderr = new EventEmitter();
-    child.kill = vi.fn();
-    spawnMock.mockImplementation(() => child);
-
-    const pending = runLoraBaseNorms(resolveVenvPython(TOOLKIT_ROOT), TOOLKIT_ROOT, 'lora.safetensors', '{}', 40);
-    await expect(pending).rejects.toThrow('base enrichment timed out after 40ms');
-    expect(child.kill).toHaveBeenCalled();
+    writeSidecar(folder, id, heatmapBody(), null, 2);
+    expect(readLatestLoRAHeatmap(folder)).toEqual({ kind: 'missing' });
   });
 });

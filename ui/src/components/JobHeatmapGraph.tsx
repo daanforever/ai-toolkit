@@ -14,7 +14,7 @@ type MetricHelp = {
 };
 
 const SHARED_HELP = [
-  'A snapshot of the newest saved LoRA file, not a chart over training steps. Each column is a model block (ordered by block name, then index). Each row is a module type inside the block, named after its keys in the file: q, k, v, and out are the attention query, key, value, and output projections; w1, w2, and w3 are the feed-forward projections.',
+  'A snapshot saved with the newest LoRA checkpoint, not a chart over training steps. The graph loads that snapshot on its own and picks up a newer checkpoint while training is running. Each column is a model block (ordered by block name, then index). Each row is a module type inside the block, named after its keys in the file: q, k, v, and out are the attention query, key, value, and output projections; w1, w2, and w3 are the feed-forward projections.',
   'Each cell is the selected metric for one module. Color is linear from the smallest to the largest value on this map, so it compares cells only with each other. Brightness is relative size, not quality. If the whole map is one color, the values are close: read the scale to see whether they are small or large.',
   'An empty cell has no value: the module does not exist in that block, or, for the ratio and the ranks, its up or down matrix is all zeros (usually at the start of training). For relative update, empty also means the original weight could not be used. A real zero update is shown as 0.',
 ];
@@ -40,7 +40,7 @@ const METRICS: { id: string; label: string; help: MetricHelp }[] = [
     label: 'Relative update (%)',
     help: {
       paragraphs: [
-        '100 × ||ΔW||_F / ||W₀||_F. W₀ is the original projection this LoRA adds to, read from the base checkpoint before quantization or adapters. The percentage says how large the update norm is next to that projection\'s own norm. It is not the change in the model output, and it is not a recommended learning rate.',
+        '100 × ||ΔW||_F / ||W₀||_F. W₀ is the original dense projection this LoRA adds to, measured when the trainer loaded the transformer, before quantization or adapters. It is not read again from the checkpoint when the graph opens. The percentage says how large the update norm is next to that projection\'s own norm. It is not the change in the model output, and it is not a recommended learning rate.',
         'The same percentage in two cells is the same fraction of each projection\'s weight norm, so a large matrix and a small one can be compared. Color still only compares cells on this map. The tooltip also shows the base RMS, the root-mean-square of W₀.',
         'An empty cell means the original weight was missing, ambiguous, the wrong shape, non-finite, or effectively zero, or the update scale is unknown. Zero means the update norm is zero and the original weight was read. A larger percentage is not automatically too high: that projection may have learned more of the task.',
       ],
@@ -126,7 +126,7 @@ function formatStamp(mtimeMs: number) {
 }
 
 export default function JobHeatmapGraph({ job }: Props) {
-  const { data, status, error, refresh } = useJobHeatmap(job.id);
+  const { data, status, error } = useJobHeatmap(job.id, job.status);
   const [metric, setMetric] = useState(METRICS[0].id);
   const [tip, setTip] = useState<{ text: string; x: number; y: number } | null>(null);
 
@@ -153,10 +153,12 @@ export default function JobHeatmapGraph({ job }: Props) {
   const hasGrid = status === 'success' && data?.available === true && rows.length > 0 && cols.length > 0 && matrix != null;
   const file = data?.file;
 
-  let statusText = 'Press Refresh';
-  if (status === 'loading') statusText = 'Loading...';
-  else if (status === 'error') statusText = 'Error';
-  else if (status === 'success' && data?.available === false) statusText = 'No saved LoRA yet';
+  const noHeatmap = status === 'success' && data?.available === false && data.reason === 'no_heatmap';
+  const noLora = status === 'success' && data?.available === false && !noHeatmap;
+  let statusText = 'Loading...';
+  if (status === 'error' || (status === 'success' && data?.available === true && !hasGrid)) statusText = 'Error';
+  else if (noLora) statusText = 'No saved LoRA yet';
+  else if (noHeatmap) statusText = 'No heatmap for this LoRA';
   else if (hasGrid) statusText = `${cols.length} × ${rows.length}`;
 
   return (
@@ -167,26 +169,10 @@ export default function JobHeatmapGraph({ job }: Props) {
           <h2 className="text-gray-100 text-sm font-medium">Heatmap graph</h2>
           <span className="text-xs text-gray-400 truncate">{statusText}</span>
         </div>
-        <button
-          type="button"
-          onClick={() => {
-            setTip(null);
-            void refresh();
-          }}
-          disabled={status === 'loading'}
-          className="px-3 py-1 rounded-md text-xs bg-gray-700/60 hover:bg-gray-700 text-gray-200 border border-gray-700 disabled:opacity-50"
-        >
-          Refresh
-        </button>
       </div>
 
       <div className="px-4 pt-4 pb-4">
         <div className="bg-gray-950 rounded-lg border border-gray-800 min-h-96 relative p-3">
-          {status === 'idle' && (
-            <div className="h-80 w-full flex items-center justify-center text-sm text-gray-400">
-              Press Refresh to read the latest saved LoRA.
-            </div>
-          )}
           {status === 'loading' && (
             <div className="h-80 w-full flex items-center justify-center text-sm text-gray-400">Loading heatmap...</div>
           )}
@@ -195,8 +181,13 @@ export default function JobHeatmapGraph({ job }: Props) {
               {error || 'Failed to load heatmap.'}
             </div>
           )}
-          {status === 'success' && data?.available === false && (
+          {noLora && (
             <div className="h-80 w-full flex items-center justify-center text-sm text-gray-400">No saved LoRA yet.</div>
+          )}
+          {noHeatmap && (
+            <div className="h-80 w-full flex items-center justify-center text-sm text-gray-400 px-6 text-center">
+              No heatmap was saved with this LoRA.
+            </div>
           )}
           {status === 'success' && data?.available === true && !hasGrid && (
             <div className="h-80 w-full flex items-center justify-center text-sm text-red-300">
@@ -277,10 +268,10 @@ export default function JobHeatmapGraph({ job }: Props) {
                 {file.mtime_ms ? ` · ${formatStamp(file.mtime_ms)}` : ''}
               </div>
             )}
-            {data?.available && data.base?.path && (
+            {data?.available && data.base && (data.base.path || data.base.reference) && (
               <div className="mt-2 text-[11px] text-gray-400 break-all">
-                Base: {data.base.path}
-                {data.base.verified_snapshot ? '' : ' · configured base, not a verified historical snapshot'}
+                Base: {data.base.path || data.base.reference}
+                {data.base.verified_snapshot ? '' : ' · loaded weights, not a pinned revision'}
               </div>
             )}
             {data?.available && data.base_error && (

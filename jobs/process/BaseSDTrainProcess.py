@@ -449,6 +449,26 @@ class BaseSDTrainProcess(BaseTrainProcess):
         })
         return info
 
+    def _remove_save_item(self, item: str) -> None:
+        """Delete one rotated save, its yaml sibling, and a paired heatmap sidecar."""
+        from toolkit.lora_heatmap import paired_heatmap_path
+
+        sidecar = None
+        if os.path.isfile(item) and item.endswith(".safetensors"):
+            sidecar = paired_heatmap_path(item)
+        if os.path.isdir(item):
+            shutil.rmtree(item)
+        else:
+            os.remove(item)
+        yaml_file = os.path.splitext(item)[0] + ".yaml"
+        if os.path.exists(yaml_file):
+            os.remove(yaml_file)
+        if sidecar and os.path.isfile(sidecar):
+            try:
+                os.remove(sidecar)
+            except OSError as exc:
+                print_acc(f"Could not remove heatmap {sidecar}: {exc}")
+
     def clean_up_saves(self):
         if not self.accelerator.is_main_process:
             return
@@ -515,25 +535,12 @@ class BaseSDTrainProcess(BaseTrainProcess):
             for item in items_to_remove:
                 print_acc(f"Removing old save: {item}")
                 try:
-                    if os.path.isdir(item):
-                        shutil.rmtree(item)
-                    else:
-                        os.remove(item)
-                    # see if a yaml file with same name exists
-                    yaml_file = os.path.splitext(item)[0] + ".yaml"
-                    if os.path.exists(yaml_file):
-                        os.remove(yaml_file)
+                    self._remove_save_item(item)
                 except PermissionError as e:
                     print_acc(f"Could not remove {item}: {e}. Skipping (file may be in use).")
                     try:
                         time.sleep(2)
-                        if os.path.isdir(item):
-                            shutil.rmtree(item)
-                        else:
-                            os.remove(item)
-                        yaml_file = os.path.splitext(item)[0] + ".yaml"
-                        if os.path.exists(yaml_file):
-                            os.remove(yaml_file)
+                        self._remove_save_item(item)
                         print_acc(f"Retry succeeded: removed {item}")
                     except PermissionError:
                         print_acc(f"Retry failed for {item}. Leaving file in place.")
@@ -1416,6 +1423,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
         self.hook_after_sd_init_before_load()
         # run base sd process run
         self.sd.load_model()
+        # Heatmap base selection reads these flags at save time, including runtime turbo changes.
+        self.sd._heatmap_train_config = self.train_config
         
         # compile the model if needed
         if self.model_config.compile:

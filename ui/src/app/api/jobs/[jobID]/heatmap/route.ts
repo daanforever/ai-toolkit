@@ -1,22 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { PrismaClient } from '@prisma/client';
 import path from 'path';
-import { JobConfigError, loadJobConfig } from '../../../../../../cron/loadJobConfig';
 import { getTrainingFolder } from '@/server/settings';
-import {
-  applyBaseNorms,
-  canEnrich,
-  enrichmentBudget,
-  pickLatestSafetensors,
-  runLoraBaseNorms,
-  runLoraHeatmap,
-  selectHeatmapBase,
-  withBaseUnavailable,
-} from '@/server/jobHeatmap';
-import { TOOLKIT_ROOT, resolveVenvPython } from '@/paths';
+import { readLatestLoRAHeatmap } from '@/server/jobHeatmap';
 
 export const runtime = 'nodejs';
-export const maxDuration = 60;
+export const maxDuration = 30;
 
 const prisma = new PrismaClient();
 
@@ -32,46 +21,15 @@ export async function GET(_request: NextRequest, { params }: { params: { jobID: 
 
   const trainingFolder = await getTrainingFolder();
   const jobFolder = path.join(trainingFolder, job.name);
-  const filePath = pickLatestSafetensors(jobFolder);
-  if (!filePath) {
+  const result = readLatestLoRAHeatmap(jobFolder);
+  if (result.kind === 'none') {
     return NextResponse.json({ available: false });
   }
-
-  const started = Date.now();
-  const python = resolveVenvPython(TOOLKIT_ROOT);
-  let configError: string | null = null;
-  let selection: ReturnType<typeof selectHeatmapBase> | null = null;
-  try {
-    selection = selectHeatmapBase(loadJobConfig(jobFolder, job.job_config ?? ''));
-  } catch (error) {
-    if (!(error instanceof JobConfigError)) throw error;
-    configError = error.message;
+  if (result.kind === 'missing') {
+    return NextResponse.json({ available: false, reason: 'no_heatmap' });
   }
-
-  try {
-    const payload = await runLoraHeatmap(python, TOOLKIT_ROOT, filePath, {
-      scaleJson: selection?.scale ? JSON.stringify(selection.scale) : undefined,
-    });
-    if (configError || selection == null || selection.error || selection.spec == null || selection.meta == null) {
-      const reason = configError ?? selection?.error ?? 'base checkpoint was not configured';
-      return NextResponse.json({ ...withBaseUnavailable(payload, reason, selection?.meta ?? null), available: true });
-    }
-    const budget = enrichmentBudget(Date.now() - started);
-    if (!canEnrich(budget)) {
-      return NextResponse.json({
-        ...withBaseUnavailable(payload, 'no time left to read base weights', selection.meta),
-        available: true,
-      });
-    }
-    try {
-      const norms = await runLoraBaseNorms(python, TOOLKIT_ROOT, filePath, JSON.stringify(selection.spec), budget);
-      return NextResponse.json({ ...applyBaseNorms(payload, norms, selection.meta), available: true });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      return NextResponse.json({ ...withBaseUnavailable(payload, message, selection.meta), available: true });
-    }
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    return NextResponse.json({ error: message }, { status: 500 });
+  if (result.kind === 'failed') {
+    return NextResponse.json({ error: result.message }, { status: 500 });
   }
+  return NextResponse.json({ ...result.body, available: true });
 }

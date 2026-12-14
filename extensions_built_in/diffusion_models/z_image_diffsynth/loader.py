@@ -13,6 +13,7 @@ from diffusers import AutoencoderKL, ZImageTransformer2DModel
 
 from toolkit.paths import normalize_path
 from toolkit.util.device import safe_module_to_device
+from toolkit.lora_base_norms import capture_loaded_base
 from toolkit.util.quantize import quantize, get_qtype, quantize_model
 from toolkit.util.debug import is_debug_enabled
 from toolkit.basic import flush
@@ -153,6 +154,13 @@ def _load_transformer_by_mode(
     return dit, is_diffusers
 
 
+def _capture_loaded_transformer(base_model, module, role: str, reference: str, source: str) -> None:
+    """Record dense projection norms before quantize_model replaces the weights."""
+    if base_model is None or module is None:
+        return
+    capture_loaded_base(base_model, role, module, reference, source)
+
+
 def load_components(
     model_path: str,
     base_model_path: Optional[str],
@@ -204,6 +212,13 @@ def load_components(
         sampling_dit, sampling_is_diffusers = _load_transformer_by_mode(
             sp_transformer_folder, dtype, device, mode, log, "sampling transformer"
         )
+        _capture_loaded_transformer(
+            base_model,
+            sampling_dit,
+            "sampling",
+            sampling_transformer_path,
+            "sampling_name_or_path",
+        )
 
         if quantize_transformer and base_model is not None:
             log("Quantizing sampling transformer")
@@ -231,6 +246,7 @@ def load_components(
     dit, dit_is_diffusers = _load_transformer_by_mode(
         transformer_folder, dtype, device, mode, log, "transformer"
     )
+    _capture_loaded_transformer(base_model, dit, "main", model_path, "name_or_path")
     if quantize_transformer and base_model is not None:
         log("Quantizing transformer")
         if is_debug_enabled():

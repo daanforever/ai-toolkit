@@ -1,15 +1,10 @@
-import { spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
-import type { LoadedJobConfig } from '../../cron/loadJobConfig';
 
-/** flower.safetensors (210 modules, 70MB) scores in ~0.25s. 60s covers larger checkpoints. */
-export const HEATMAP_TIMEOUT_MS = 60_000;
-export const HEATMAP_RESPONSE_RESERVE_MS = 2_000;
-const MIN_ENRICHMENT_MS = 1_000;
-const NORM_EPS = 1e-12;
-const SUPPORTED_ARCH = new Set(['zimage', 'zimage_diffsynth']);
-const SCALE_TYPES = new Set(['lora', 'peft']);
+const MAX_HEADER_BYTES = 8_000_000;
+const HEATMAP_ID = /^[0-9a-fA-F]{32}$/;
+const HEATMAP_DIR = '.heatmaps';
+const METRIC_KEYS = ['frobenius', 'balance', 'stable_rank', 'effective_rank', 'relative_update'] as const;
 
 export function pickLatestSafetensors(jobFolder: string): string | null {
   if (!fs.existsSync(jobFolder)) return null;
@@ -26,145 +21,63 @@ export function pickLatestSafetensors(jobFolder: string): string | null {
   return latest == null ? null : latest.file;
 }
 
-export function enrichmentBudget(elapsedMs: number): number {
-  return Math.max(0, HEATMAP_TIMEOUT_MS - elapsedMs - HEATMAP_RESPONSE_RESERVE_MS);
-}
-
-export function relativePercent(frobenius: number | null, baseNorm: number | null): number | null {
-  if (frobenius == null || baseNorm == null) return null;
-  if (!Number.isFinite(frobenius) || !Number.isFinite(baseNorm) || !(baseNorm > NORM_EPS)) return null;
-  const value = (100 * frobenius) / baseNorm;
-  return Number.isFinite(value) ? value : null;
-}
-
-export interface HeatmapScaleSpec {
-  alpha: number;
-  use_rslora: boolean;
-}
-
-export interface HeatmapBaseMeta {
+export interface SavedHeatmapBase {
   reference: string;
+  path: string | null;
   source: 'name_or_path' | 'sampling_name_or_path';
-  config_source: 'yaml' | 'database';
+  config_source: 'loaded_weights' | 'yaml' | 'database';
   pinned: boolean;
   verified_snapshot: boolean;
-  path: string | null;
 }
 
-export interface HeatmapBaseSelection {
-  spec: { reference: string; revision: string | null; arch: string } | null;
-  meta: HeatmapBaseMeta | null;
-  scale: HeatmapScaleSpec | null;
-  error: string | null;
-}
+export type HeatmapRead =
+  | { kind: 'none' }
+  | { kind: 'missing' }
+  | { kind: 'failed'; message: string }
+  | { kind: 'ready'; body: Record<string, unknown> };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value != null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function nonemptyString(value: unknown): string | null {
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  return trimmed === '' ? null : trimmed;
+function readSafetensorsHeader(filePath: string): Record<string, unknown> | null {
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const prefix = Buffer.alloc(8);
+    if (fs.readSync(fd, prefix, 0, 8, 0) !== 8) return null;
+    const length = Number(prefix.readBigUInt64LE(0));
+    if (!Number.isSafeInteger(length) || length <= 0 || length > MAX_HEADER_BYTES) return null;
+    const raw = Buffer.alloc(length);
+    if (fs.readSync(fd, raw, 0, length, 8) !== length) return null;
+    const parsed: unknown = JSON.parse(raw.toString('utf8'));
+    return isRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  } finally {
+    if (fd != null) fs.closeSync(fd);
+  }
 }
 
-function isLocalReference(reference: string): boolean {
-  return path.win32.isAbsolute(reference) || path.posix.isAbsolute(reference) || /^[a-zA-Z]:[\\/]/.test(reference);
+function isLoraHeader(header: Record<string, unknown>): boolean {
+  return Object.keys(header).some(
+    key => key !== '__metadata__' && (key.endsWith('.lora_down.weight') || key.endsWith('.lora_A.weight')),
+  );
 }
 
-function readScale(network: unknown): HeatmapScaleSpec | null {
-  if (!isRecord(network)) return null;
-  const type = typeof network.type === 'string' ? network.type.toLowerCase() : '';
-  if (!SCALE_TYPES.has(type)) return null;
-  const alpha = network.linear_alpha;
-  if (typeof alpha !== 'number' || !Number.isFinite(alpha) || alpha < 0) return null;
-  const kwargs = network.network_kwargs;
-  let useRslora = false;
-  if (isRecord(kwargs) && 'use_rslora' in kwargs) {
-    if (typeof kwargs.use_rslora !== 'boolean') return null;
-    useRslora = kwargs.use_rslora;
-  }
-  return { alpha, use_rslora: useRslora };
+function heatmapId(header: Record<string, unknown>): string | null {
+  const meta = header.__metadata__;
+  if (!isRecord(meta)) return null;
+  const value = meta.aitk_heatmap_id;
+  if (typeof value !== 'string' || !HEATMAP_ID.test(value)) return null;
+  return value.toLowerCase();
 }
 
-export function selectHeatmapBase(loaded: LoadedJobConfig): HeatmapBaseSelection {
-  const process = loaded.document.config?.process?.[0];
-  if (!isRecord(process)) {
-    return { spec: null, meta: null, scale: null, error: 'Job config is missing config.process[0]' };
-  }
-  const scale = readScale(process.network);
-  const model = process.model;
-  const train = isRecord(process.train) ? process.train : {};
-  if (!isRecord(model)) {
-    return { spec: null, meta: null, scale, error: 'Job config is missing model' };
-  }
-  const arch = nonemptyString(model.arch);
-  if (arch == null || !SUPPORTED_ARCH.has(arch)) {
-    return { spec: null, meta: null, scale, error: `base norms are not supported for arch ${arch ?? 'unknown'}` };
-  }
-  const teacher = train.turbo_teacher_weight;
-  const turboLora = train.turbo_lora;
-  if (teacher != null && typeof teacher !== 'boolean') {
-    return { spec: null, meta: null, scale, error: 'turbo_teacher_weight is not a boolean' };
-  }
-  if (turboLora != null && typeof turboLora !== 'boolean') {
-    return { spec: null, meta: null, scale, error: 'turbo_lora is not a boolean' };
-  }
-  if (teacher === true && turboLora === true) {
-    return {
-      spec: null,
-      meta: null,
-      scale,
-      error: 'ambiguous training base: turbo_teacher_weight and turbo_lora are both true',
-    };
-  }
-  if (
-    nonemptyString(model.assistant_lora_path) ||
-    nonemptyString(model.accuracy_recovery_adapter) ||
-    (typeof model.qtype === 'string' && model.qtype.includes('|'))
-  ) {
-    return {
-      spec: null,
-      meta: null,
-      scale,
-      error: 'base norms are not read when an assistant LoRA or accuracy recovery adapter changes the base weights',
-    };
-  }
-  const source = teacher === true ? 'sampling_name_or_path' : 'name_or_path';
-  const reference = nonemptyString(model[source]);
-  if (reference == null) {
-    const error =
-      teacher === true
-        ? 'turbo_teacher_weight=true but sampling_name_or_path is missing'
-        : 'model.name_or_path is missing';
-    return { spec: null, meta: null, scale, error };
-  }
-  const revision = nonemptyString(model.revision);
-  const pinned = revision != null;
-  const meta: HeatmapBaseMeta = {
-    reference,
-    source,
-    config_source: loaded.source,
-    pinned,
-    verified_snapshot: loaded.source === 'yaml' && (pinned || isLocalReference(reference)),
-    path: null,
-  };
-  return {
-    spec: { reference, revision, arch },
-    meta,
-    scale,
-    error: null,
-  };
+function isStringList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length > 0 && value.every(item => typeof item === 'string');
 }
 
-function matrixSize(payload: Record<string, unknown>): { rows: number; cols: number } | null {
-  const rows = payload.rows;
-  const cols = payload.cols;
-  if (!Array.isArray(rows) || !Array.isArray(cols) || rows.length === 0 || cols.length === 0) return null;
-  return { rows: rows.length, cols: cols.length };
-}
-
-function isNumberMatrix(value: unknown, rows: number, cols: number): value is (number | null)[][] {
+function isNumberMatrix(value: unknown, rows: number, cols: number): boolean {
   if (!Array.isArray(value) || value.length !== rows) return false;
   return value.every(
     row =>
@@ -174,181 +87,112 @@ function isNumberMatrix(value: unknown, rows: number, cols: number): value is (n
   );
 }
 
-function sameLabels(payload: Record<string, unknown>, norms: Record<string, unknown>): boolean {
-  const rows = payload.rows;
-  const cols = payload.cols;
-  const normRows = norms.rows;
-  const normCols = norms.cols;
-  if (!Array.isArray(rows) || !Array.isArray(cols) || !Array.isArray(normRows) || !Array.isArray(normCols)) return false;
-  if (rows.length !== normRows.length || cols.length !== normCols.length) return false;
-  return rows.every((row, index) => row === normRows[index]) && cols.every((col, index) => col === normCols[index]);
+function readOptionalNumber(value: unknown): number | null | undefined {
+  if (value == null) return null;
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  return undefined;
 }
 
-export function blankMatrix(rows: number, cols: number): null[][] {
-  return Array.from({ length: rows }, () => Array.from({ length: cols }, () => null));
-}
-
-export function withBaseUnavailable(
-  payload: Record<string, unknown>,
-  error: string,
-  meta: HeatmapBaseMeta | null,
-): Record<string, unknown> {
-  const size = matrixSize(payload);
-  const metrics = isRecord(payload.metrics) ? { ...payload.metrics } : {};
-  const next: Record<string, unknown> = {
-    ...payload,
-    metrics,
-    base: meta,
-    base_error: error,
-  };
-  if (size) {
-    const blank = blankMatrix(size.rows, size.cols);
-    metrics.relative_update = blank;
-    next.base_rms = blank;
-  }
-  return next;
-}
-
-export function applyBaseNorms(
-  payload: Record<string, unknown>,
-  norms: Record<string, unknown>,
-  meta: HeatmapBaseMeta | null,
-): Record<string, unknown> {
-  const basePath = typeof norms.base_path === 'string' ? norms.base_path : null;
-  const base = meta ? { ...meta, path: basePath } : null;
-  if (typeof norms.base_error === 'string' && norms.base_error !== '') {
-    return withBaseUnavailable(payload, norms.base_error, base);
-  }
-  const size = matrixSize(payload);
-  const metrics = isRecord(payload.metrics) ? payload.metrics : null;
-  const frobenius = metrics?.frobenius;
-  if (
-    !size ||
-    !sameLabels(payload, norms) ||
-    !isNumberMatrix(norms.base_norm, size.rows, size.cols) ||
-    !isNumberMatrix(norms.base_rms, size.rows, size.cols) ||
-    !isNumberMatrix(frobenius, size.rows, size.cols)
-  ) {
-    return withBaseUnavailable(payload, 'base norm matrix does not match the LoRA heatmap', base);
-  }
-  const relative = frobenius.map((row, rowIndex) =>
-    row.map((value, colIndex) => relativePercent(value, (norms.base_norm as (number | null)[][])[rowIndex][colIndex])),
-  );
+function readBase(value: unknown): SavedHeatmapBase | null | undefined {
+  if (value == null) return null;
+  if (!isRecord(value)) return undefined;
+  const source = value.source;
+  const configSource = value.config_source;
+  if (source !== 'name_or_path' && source !== 'sampling_name_or_path') return undefined;
+  if (configSource !== 'loaded_weights' && configSource !== 'yaml' && configSource !== 'database') return undefined;
+  if (typeof value.reference !== 'string') return undefined;
+  if (!(value.path == null || typeof value.path === 'string')) return undefined;
+  if (typeof value.pinned !== 'boolean' || typeof value.verified_snapshot !== 'boolean') return undefined;
   return {
-    ...payload,
-    metrics: { ...metrics, relative_update: relative },
-    base_rms: norms.base_rms,
-    base,
-    base_error: null,
+    reference: value.reference,
+    path: value.path == null ? null : value.path,
+    source,
+    config_source: configSource,
+    pinned: value.pinned,
+    verified_snapshot: value.verified_snapshot,
   };
 }
 
-function runHeatmapChild(
-  pythonPath: string,
-  toolkitRoot: string,
-  args: string[],
-  timeoutMs: number,
-  timeoutMessage: string,
-): Promise<Record<string, unknown>> {
-  const script = path.join(toolkitRoot, 'toolkit', 'lora_heatmap.py');
-  if (!fs.existsSync(script)) {
-    return Promise.reject(new Error(`lora_heatmap.py not found at ${script}`));
+function normalizeHeatmap(value: unknown, filePath: string, mtimeMs: number): Record<string, unknown> | null {
+  if (!isRecord(value) || !isStringList(value.rows) || !isStringList(value.cols) || !isRecord(value.metrics)) return null;
+  const rows = value.rows.length;
+  const cols = value.cols.length;
+  const metrics: Record<string, unknown> = {};
+  for (const key of METRIC_KEYS) {
+    if (!isNumberMatrix(value.metrics[key], rows, cols)) return null;
+    metrics[key] = value.metrics[key];
   }
-
-  return new Promise((resolve, reject) => {
-    const child = spawn(pythonPath, [script, ...args], {
-      cwd: toolkitRoot,
-      windowsHide: true,
-      env: {
-        ...process.env,
-        CUDA_VISIBLE_DEVICES: '-1',
-        PYTHONIOENCODING: 'utf-8',
-      },
-    });
-
-    let stdout = '';
-    let stderr = '';
-    let settled = false;
-    const finish = (settle: () => void) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      settle();
-    };
-    const timer = setTimeout(() => {
-      child.kill();
-      finish(() => reject(new Error(timeoutMessage)));
-    }, timeoutMs);
-
-    child.stdout.on('data', (chunk: Buffer | string) => {
-      stdout += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-    });
-    child.stderr.on('data', (chunk: Buffer | string) => {
-      stderr += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-    });
-    child.on('error', error => {
-      finish(() => reject(error));
-    });
-    child.on('close', code => {
-      finish(() => {
-        if (code !== 0) {
-          reject(new Error(stderr.trim() || `heatmap exited with code ${code}`));
-          return;
-        }
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(stdout);
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          reject(new Error(`heatmap returned invalid JSON: ${message}`));
-          return;
-        }
-        if (parsed == null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          reject(new Error('heatmap returned a non-object JSON value'));
-          return;
-        }
-        resolve(parsed as Record<string, unknown>);
-      });
-    });
-  });
+  if (!isNumberMatrix(value.base_rms, rows, cols)) return null;
+  if (!isRecord(value.file)) return null;
+  const step = readOptionalNumber(value.file.step);
+  const epoch = readOptionalNumber(value.file.epoch);
+  if (step === undefined || epoch === undefined) return null;
+  const base = readBase(value.base);
+  if (base === undefined) return null;
+  if (!(value.base_error == null || typeof value.base_error === 'string')) return null;
+  return {
+    file: {
+      filename: path.basename(filePath),
+      path: filePath,
+      mtime_ms: mtimeMs,
+      step,
+      epoch,
+    },
+    rows: value.rows,
+    cols: value.cols,
+    metrics,
+    base_rms: value.base_rms,
+    base,
+    base_error: value.base_error ?? null,
+  };
 }
 
-export function runLoraHeatmap(
-  pythonPath: string,
-  toolkitRoot: string,
-  filePath: string,
-  options?: { scaleJson?: string; timeoutMs?: number },
-): Promise<Record<string, unknown>> {
-  const timeoutMs = options?.timeoutMs ?? HEATMAP_TIMEOUT_MS;
-  const args = [filePath];
-  if (options?.scaleJson) {
-    args.push('--scale-json', options.scaleJson);
+function newestLora(jobFolder: string): string | null {
+  if (!fs.existsSync(jobFolder)) return null;
+  let chosen: { file: string; mtime: number } | null = null;
+  for (const name of fs.readdirSync(jobFolder)) {
+    if (!name.endsWith('.safetensors')) continue;
+    const file = path.join(jobFolder, name);
+    let stats: fs.Stats;
+    try {
+      stats = fs.statSync(file);
+    } catch {
+      continue;
+    }
+    if (!stats.isFile()) continue;
+    const header = readSafetensorsHeader(file);
+    if (header == null || !isLoraHeader(header)) continue;
+    if (chosen == null || stats.mtimeMs > chosen.mtime) {
+      chosen = { file, mtime: stats.mtimeMs };
+    }
   }
-  return runHeatmapChild(
-    pythonPath,
-    toolkitRoot,
-    args,
-    timeoutMs,
-    `heatmap timed out after ${timeoutMs}ms`,
-  );
+  return chosen == null ? null : chosen.file;
 }
 
-export function runLoraBaseNorms(
-  pythonPath: string,
-  toolkitRoot: string,
-  filePath: string,
-  specJson: string,
-  timeoutMs: number,
-): Promise<Record<string, unknown>> {
-  return runHeatmapChild(
-    pythonPath,
-    toolkitRoot,
-    ['--base-norms', filePath, specJson],
-    timeoutMs,
-    `base enrichment timed out after ${timeoutMs}ms`,
-  );
-}
-
-export function canEnrich(budgetMs: number): boolean {
-  return budgetMs >= MIN_ENRICHMENT_MS;
+export function readLatestLoRAHeatmap(jobFolder: string): HeatmapRead {
+  const filePath = newestLora(jobFolder);
+  if (filePath == null) return { kind: 'none' };
+  const header = readSafetensorsHeader(filePath);
+  const saveId = header == null ? null : heatmapId(header);
+  if (saveId == null) return { kind: 'missing' };
+  const sidecar = path.join(jobFolder, HEATMAP_DIR, `${saveId}.json`);
+  if (!fs.existsSync(sidecar)) return { kind: 'missing' };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fs.readFileSync(sidecar, 'utf8'));
+  } catch {
+    return { kind: 'missing' };
+  }
+  if (!isRecord(parsed) || parsed.schema !== 1 || !isRecord(parsed.checkpoint)) return { kind: 'missing' };
+  if (parsed.checkpoint.save_id !== saveId) return { kind: 'missing' };
+  if (typeof parsed.error === 'string' && parsed.error !== '') return { kind: 'failed', message: parsed.error };
+  let stats: fs.Stats;
+  try {
+    stats = fs.statSync(filePath);
+  } catch {
+    return { kind: 'missing' };
+  }
+  const body = normalizeHeatmap(parsed.heatmap, filePath, stats.mtimeMs);
+  if (body == null) return { kind: 'missing' };
+  return { kind: 'ready', body };
 }

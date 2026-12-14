@@ -1,87 +1,61 @@
-import { spawnSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { describe, expect, it } from 'vitest';
-import { TOOLKIT_ROOT, resolveVenvPython } from '@/paths';
-import { applyBaseNorms, runLoraBaseNorms, runLoraHeatmap } from '@/server/jobHeatmap';
+import { afterEach, describe, expect, it } from 'vitest';
+import { readLatestLoRAHeatmap } from '@/server/jobHeatmap';
 
-const flower = path.join(TOOLKIT_ROOT, 'temp', 'flower.safetensors');
+const roots: string[] = [];
 
-describe('runLoraHeatmap', () => {
-  it('scores the flower LoRA with the project venv', async () => {
-    if (!fs.existsSync(flower)) return;
-    const python = resolveVenvPython(TOOLKIT_ROOT);
-    expect(fs.existsSync(python)).toBe(true);
-    const payload = await runLoraHeatmap(python, TOOLKIT_ROOT, flower);
-    const rows = payload.rows as unknown[];
-    const cols = payload.cols as unknown[];
-    const metrics = payload.metrics as Record<string, unknown[][]>;
-    expect(rows).toHaveLength(30);
-    expect(cols).toHaveLength(7);
-    expect(metrics.frobenius).toHaveLength(30);
-    expect(metrics.relative_update).toBeUndefined();
-    expect(metrics.stable_rank[0]).toHaveLength(7);
-    const file = payload.file as { step: number };
-    expect(file.step).toBe(10);
-  }, 60_000);
+afterEach(() => {
+  while (roots.length > 0) {
+    const root = roots.pop();
+    if (root) fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
-  it('reads A/B weights and a local base checkpoint', async () => {
-    const python = resolveVenvPython(TOOLKIT_ROOT);
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'heatmap-base-'));
-    const writer = path.join(root, 'write_fixture.py');
+describe('saved heatmap identity', () => {
+  it('follows a renamed checkpoint through the save id', () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'heatmap-clone-'));
+    roots.push(folder);
+    const id = '1234567890abcdef1234567890abcdef';
+    const source = path.join(folder, 'source_000000004.safetensors');
+    const header = {
+      __metadata__: { aitk_heatmap_id: id },
+      'diffusion_model.layers.0.attention.to_q.lora_down.weight': { dtype: 'F32', shape: [1, 1], data_offsets: [0, 4] },
+    };
+    const json = Buffer.from(JSON.stringify(header));
+    const length = Buffer.alloc(8);
+    length.writeBigUInt64LE(BigInt(json.length));
+    fs.writeFileSync(source, Buffer.concat([length, json, Buffer.alloc(4)]));
+    fs.mkdirSync(path.join(folder, '.heatmaps'));
     fs.writeFileSync(
-      writer,
-      [
-        'import os',
-        'import torch',
-        'from safetensors.torch import save_file',
-        `root = ${JSON.stringify(root)}`,
-        'base = os.path.join(root, "base", "transformer")',
-        'os.makedirs(base)',
-        'save_file({',
-        '    "diffusion_model.layers.0.attention.to_q.lora_A.weight": torch.eye(2, 4),',
-        '    "diffusion_model.layers.0.attention.to_q.lora_B.weight": torch.eye(3, 2),',
-        '    "diffusion_model.layers.0.attention.to_q.alpha": torch.tensor(4.0),',
-        '}, os.path.join(root, "lora.safetensors"))',
-        'save_file(',
-        '    {"layers.0.attention.to_q.weight": torch.arange(12, dtype=torch.float32).reshape(3, 4)},',
-        '    os.path.join(base, "diffusion_pytorch_model.safetensors"),',
-        ')',
-        '',
-      ].join('\n'),
+      path.join(folder, '.heatmaps', `${id}.json`),
+      JSON.stringify({
+        schema: 1,
+        checkpoint: { save_id: id },
+        error: null,
+        heatmap: {
+          file: { filename: 'source_000000004.safetensors', path: source, mtime_ms: 1, step: 4, epoch: null },
+          rows: ['layers_0'],
+          cols: ['attention_to_q'],
+          metrics: {
+            frobenius: [[2]],
+            balance: [[1]],
+            stable_rank: [[1]],
+            effective_rank: [[1]],
+            relative_update: [[null]],
+          },
+          base_rms: [[null]],
+          base: null,
+          base_error: 'base norms were not captured',
+        },
+      }),
     );
-    try {
-      const wrote = spawnSync(python, [writer], { encoding: 'utf8' });
-      expect(wrote.status, wrote.stderr).toBe(0);
-      const lora = path.join(root, 'lora.safetensors');
-      const score = await runLoraHeatmap(python, TOOLKIT_ROOT, lora, {
-        scaleJson: JSON.stringify({ alpha: 99, use_rslora: true }),
-      });
-      const norms = await runLoraBaseNorms(
-        python,
-        TOOLKIT_ROOT,
-        lora,
-        JSON.stringify({ reference: path.join(root, 'base'), revision: null, arch: 'zimage' }),
-        20_000,
-      );
-      const merged = applyBaseNorms(score, norms, {
-        reference: path.join(root, 'base'),
-        source: 'name_or_path',
-        config_source: 'yaml',
-        pinned: false,
-        verified_snapshot: true,
-        path: null,
-      });
-      const frobenius = (score.metrics as { frobenius: number[][] }).frobenius[0][0];
-      const baseNorm = (norms.base_norm as number[][])[0][0];
-      const relative = (merged.metrics as { relative_update: number[][] }).relative_update[0][0];
-      expect(frobenius).toBeGreaterThan(0);
-      expect(baseNorm).toBeCloseTo(Math.sqrt(506), 5);
-      expect(relative).toBeCloseTo((100 * frobenius) / baseNorm, 5);
-      expect(merged.base_error).toBeNull();
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  }, 60_000);
+    const renamed = path.join(folder, 'clone_000000004.safetensors');
+    fs.renameSync(source, renamed);
+    const result = readLatestLoRAHeatmap(folder);
+    expect(result.kind).toBe('ready');
+    if (result.kind !== 'ready') return;
+    expect(result.body.file).toMatchObject({ filename: 'clone_000000004.safetensors', path: renamed, step: 4 });
+  });
 });

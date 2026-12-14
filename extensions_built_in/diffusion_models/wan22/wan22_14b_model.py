@@ -29,7 +29,8 @@ from .wan22_5b_model import (
     time_text_monkeypatch,
 )
 from toolkit.memory_management import MemoryManager
-from safetensors.torch import load_file, save_file
+from safetensors.torch import load_file
+from toolkit.lora_heatmap import save_lora_checkpoint
 
 
 boundary_ratio_t2v = 0.875
@@ -502,7 +503,7 @@ class Wan2214bModel(Wan21):
     ):
         if not self.network.network_config.split_multistage_loras:
             # just save as a combo lora
-            save_file(state_dict, output_path, metadata=metadata)
+            save_lora_checkpoint(state_dict, output_path, metadata, self.network)
             return
 
         # we need to build out both dictionaries for high and low noise LoRAs
@@ -528,14 +529,14 @@ class Wan2214bModel(Wan21):
             high_noise_lora_path = output_path.replace(
                 ".safetensors", "_high_noise.safetensors"
             )
-            save_file(high_noise_lora, high_noise_lora_path, metadata=metadata)
+            save_lora_checkpoint(high_noise_lora, high_noise_lora_path, metadata, self.network)
 
         if len(low_noise_lora.keys()) > 0:
             # save the low noise LoRA
             low_noise_lora_path = output_path.replace(
                 ".safetensors", "_low_noise.safetensors"
             )
-            save_file(low_noise_lora, low_noise_lora_path, metadata=metadata)
+            save_lora_checkpoint(low_noise_lora, low_noise_lora_path, metadata, self.network)
 
     def load_lora(self, file: str):
         # if it doesnt have high_noise or low_noise, it is a combo LoRA
