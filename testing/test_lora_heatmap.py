@@ -19,6 +19,7 @@ from toolkit.lora_heatmap import (
     METRIC_NAMES,
     METRIC_STABLE_RANK,
     UnsupportedLoRAFormat,
+    compute_base_norms,
     compute_lora_heatmap,
 )
 
@@ -207,15 +208,99 @@ def test_missing_cells_and_block_names(tmp_path):
     assert frobenius[3][3] is not None
 
 
-def test_peft_keys_are_rejected(tmp_path):
-    path = str(tmp_path / "peft.safetensors")
+def _ab_pair(prefix, down, up, alpha=None):
+    tensors = {
+        f"{prefix}.lora_A.weight": down,
+        f"{prefix}.lora_B.weight": up,
+    }
+    if alpha is not None:
+        tensors[f"{prefix}.alpha"] = alpha
+    return tensors
+
+
+def _assert_same_metrics(left, right):
+    for name in METRIC_NAMES:
+        assert left["metrics"][name][0][0] == pytest.approx(right["metrics"][name][0][0])
+
+
+def test_ab_names_match_down_up_when_scale_is_known(tmp_path):
+    generator = torch.Generator().manual_seed(19)
+    down = torch.randn(4, 8, generator=generator)
+    up = torch.randn(6, 4, generator=generator)
+    alpha = torch.tensor(8.0)
+    prefix = "diffusion_model.layers.0.attention.to_q"
+    down_path = str(tmp_path / "down.safetensors")
+    ab_path = str(tmp_path / "ab.safetensors")
+    _save(down_path, _pair(prefix, down, up, alpha))
+    _save(ab_path, _ab_pair(prefix, down, up, alpha))
+
+    down_payload = compute_lora_heatmap(down_path, {"alpha": 1.0, "use_rslora": True})
+    ab_payload = compute_lora_heatmap(ab_path, {"alpha": 1.0, "use_rslora": True})
+    assert set(down_payload["metrics"]) == set(METRIC_NAMES)
+    _assert_same_metrics(down_payload, ab_payload)
+    assert down_payload["metrics"][METRIC_FROBENIUS][0][0] == pytest.approx(_brute_frobenius(down, up, 8.0 / 4.0))
+
+
+def test_ab_without_alpha_uses_configured_scale_and_rslora(tmp_path):
+    generator = torch.Generator().manual_seed(21)
+    down = torch.randn(4, 5, generator=generator)
+    up = torch.randn(7, 4, generator=generator)
+    prefix = "diffusion_model.layers.1.attention.to_v"
+    path = str(tmp_path / "ab.safetensors")
+    _save(path, _ab_pair(prefix, down, up))
+
+    unknown = compute_lora_heatmap(path)
+    assert unknown["metrics"][METRIC_FROBENIUS][0][0] is None
+    assert unknown["metrics"][METRIC_BALANCE][0][0] is not None
+    assert unknown["metrics"][METRIC_STABLE_RANK][0][0] is not None
+
+    scaled = compute_lora_heatmap(path, {"alpha": 16.0, "use_rslora": False})
+    assert scaled["metrics"][METRIC_FROBENIUS][0][0] == pytest.approx(_brute_frobenius(down, up, 16.0 / 4.0))
+
+    stabilized = compute_lora_heatmap(path, {"alpha": 16.0, "use_rslora": True})
+    assert stabilized["metrics"][METRIC_FROBENIUS][0][0] == pytest.approx(
+        _brute_frobenius(down, up, 16.0 / math.sqrt(4.0))
+    )
+    assert stabilized["metrics"][METRIC_STABLE_RANK][0][0] == pytest.approx(
+        scaled["metrics"][METRIC_STABLE_RANK][0][0]
+    )
+
+
+def test_down_up_scale_fallback_ignores_scale_spec(tmp_path):
+    down = torch.randn(2, 3)
+    up = torch.randn(3, 2)
+    path = str(tmp_path / "down.safetensors")
+    _save(path, _pair("diffusion_model.layers.0.attention.to_k", down, up))
+    payload = compute_lora_heatmap(path, {"alpha": 32.0, "use_rslora": True})
+    assert payload["metrics"][METRIC_FROBENIUS][0][0] == pytest.approx(_brute_frobenius(down, up, 1.0))
+
+
+def test_conflicting_factor_names_are_rejected(tmp_path):
+    path = str(tmp_path / "both.safetensors")
     _save(
         path,
         {
-            "blocks.0.attn.lora_A.weight": torch.randn(4, 8),
-            "blocks.0.attn.lora_B.weight": torch.randn(8, 4),
+            "diffusion_model.layers.0.attention.to_q.lora_down.weight": torch.randn(2, 3),
+            "diffusion_model.layers.0.attention.to_q.lora_A.weight": torch.randn(2, 3),
+            "diffusion_model.layers.0.attention.to_q.lora_up.weight": torch.randn(3, 2),
         },
     )
+    with pytest.raises(ValueError, match="conflicting LoRA factor names"):
+        compute_lora_heatmap(path)
+
+
+def test_dora_keys_are_rejected(tmp_path):
+    path = str(tmp_path / "dora.safetensors")
+    tensors = _ab_pair("diffusion_model.layers.0.attention.to_q", torch.randn(2, 3), torch.randn(3, 2))
+    tensors["diffusion_model.layers.0.attention.to_q.lora_magnitude_vector"] = torch.randn(3)
+    _save(path, tensors)
+    with pytest.raises(UnsupportedLoRAFormat, match="DoRA"):
+        compute_lora_heatmap(path)
+
+
+def test_other_peft_keys_are_rejected(tmp_path):
+    path = str(tmp_path / "bias.safetensors")
+    _save(path, {"diffusion_model.layers.0.attention.to_q.lora_A.bias": torch.randn(4)})
     with pytest.raises(UnsupportedLoRAFormat, match="lora_A"):
         compute_lora_heatmap(path)
 
@@ -268,6 +353,198 @@ def test_cli_prints_json_and_errors(tmp_path):
     failed = subprocess.run([sys.executable, _SCRIPT, str(corrupt)], capture_output=True, text=True, check=False)
     assert failed.returncode == 1
     assert failed.stderr.strip() != ""
+
+
+def _base_spec(root):
+    return {"reference": str(root), "revision": None, "arch": "zimage"}
+
+
+def _save_single_base(root, tensors):
+    transformer = root / "transformer"
+    transformer.mkdir(parents=True)
+    _save(str(transformer / "diffusion_pytorch_model.safetensors"), tensors)
+
+
+def _lora_for(prefix, down, up, alpha=None, ab=False):
+    return _ab_pair(prefix, down, up, alpha) if ab else _pair(prefix, down, up, alpha)
+
+
+def test_base_norms_match_dense_reference(tmp_path):
+    generator = torch.Generator().manual_seed(31)
+    down = torch.randn(4, 6, generator=generator)
+    up = torch.randn(5, 4, generator=generator)
+    weight = torch.randn(5, 6, generator=generator)
+    prefix = "diffusion_model.layers.0.attention.to_q"
+    lora = str(tmp_path / "lora.safetensors")
+    _save(lora, _pair(prefix, down, up, torch.tensor(8.0)))
+    _save_single_base(tmp_path / "base", {"layers.0.attention.to_q.weight": weight})
+
+    norms = compute_base_norms(lora, _base_spec(tmp_path / "base"))
+    score = compute_lora_heatmap(lora)
+    base_norm = float(torch.linalg.norm(weight.float()))
+    assert norms["base_error"] is None
+    assert norms["base_norm"][0][0] == pytest.approx(base_norm)
+    assert norms["base_rms"][0][0] == pytest.approx(base_norm / math.sqrt(weight.numel()))
+    assert 100.0 * score["metrics"][METRIC_FROBENIUS][0][0] / norms["base_norm"][0][0] == pytest.approx(
+        100.0 * _brute_frobenius(down, up, 8.0 / 4.0) / base_norm
+    )
+
+
+def test_base_norms_bf16_zero_update_and_zero_base(tmp_path):
+    down = torch.randn(2, 4)
+    up = torch.zeros(3, 2)
+    weight = torch.randn(3, 4).to(torch.bfloat16)
+    zero = torch.zeros(3, 4)
+    lora = str(tmp_path / "lora.safetensors")
+    tensors = {}
+    tensors.update(_pair("diffusion_model.layers.0.attention.to_q", down, up, torch.tensor(2.0)))
+    tensors.update(_pair("diffusion_model.layers.1.attention.to_k", down.clone(), torch.eye(3, 2), torch.tensor(2.0)))
+    _save(lora, tensors)
+    _save_single_base(
+        tmp_path / "base",
+        {
+            "layers.0.attention.to_q.weight": weight,
+            "layers.1.attention.to_k.weight": zero,
+        },
+    )
+    norms = compute_base_norms(lora, _base_spec(tmp_path / "base"))
+    score = compute_lora_heatmap(lora)
+    q = score["cols"].index("attention_to_q")
+    k = score["cols"].index("attention_to_k")
+    stored = float(torch.linalg.norm(weight.float()))
+    assert norms["base_norm"][0][q] == pytest.approx(stored, rel=1e-5, abs=1e-5)
+    assert norms["base_rms"][0][q] == pytest.approx(stored / math.sqrt(weight.numel()), rel=1e-5, abs=1e-5)
+    assert score["metrics"][METRIC_FROBENIUS][0][q] == pytest.approx(0.0, abs=1e-8)
+    assert norms["base_norm"][1][k] == pytest.approx(0.0, abs=1e-8)
+    assert norms["base_rms"][1][k] == pytest.approx(0.0, abs=1e-8)
+
+
+def test_base_norms_indexed_shards(tmp_path):
+    generator = torch.Generator().manual_seed(33)
+    q_weight = torch.randn(4, 5, generator=generator)
+    w1_weight = torch.randn(6, 5, generator=generator)
+    down = torch.randn(2, 5, generator=generator)
+    lora = str(tmp_path / "lora.safetensors")
+    tensors = {}
+    tensors.update(_ab_pair("diffusion_model.layers.0.attention.to_q", down, torch.randn(4, 2, generator=generator)))
+    tensors.update(
+        _ab_pair(
+            "transformer._inner_dit.layers.0.feed_forward.w1",
+            down.clone(),
+            torch.randn(6, 2, generator=generator),
+        )
+    )
+    _save(lora, tensors)
+    transformer = tmp_path / "base" / "transformer"
+    transformer.mkdir(parents=True)
+    _save(str(transformer / "shard-a.safetensors"), {"layers.0.attention.to_q.weight": q_weight})
+    _save(str(transformer / "shard-b.safetensors"), {"layers.0.feed_forward.w1.weight": w1_weight})
+    index = {
+        "metadata": {"total_size": 1},
+        "weight_map": {
+            "layers.0.attention.to_q.weight": "shard-a.safetensors",
+            "layers.0.feed_forward.w1.weight": "shard-b.safetensors",
+        },
+    }
+    (transformer / "diffusion_pytorch_model.safetensors.index.json").write_text(json.dumps(index), encoding="utf-8")
+
+    norms = compute_base_norms(lora, {"reference": str(tmp_path / "base"), "arch": "zimage_diffsynth"})
+    q = norms["cols"].index("attention_to_q")
+    w1 = norms["cols"].index("feed_forward_w1")
+    assert norms["base_error"] is None
+    assert norms["base_norm"][0][q] == pytest.approx(float(torch.linalg.norm(q_weight.float())))
+    assert norms["base_norm"][0][w1] == pytest.approx(float(torch.linalg.norm(w1_weight.float())))
+
+
+def test_base_norms_unmatched_wrong_shape_ambiguous_and_nonfinite(tmp_path):
+    down = torch.randn(2, 4)
+    up = torch.randn(3, 2)
+    good = torch.randn(3, 4)
+    other = torch.randn(3, 4) + 3
+    lora = str(tmp_path / "lora.safetensors")
+    _save(lora, _pair("lora_unet__layers_0_attention_to_q", down, up, torch.tensor(2.0)))
+    _save_single_base(tmp_path / "underscore", {"layers.0.attention.to_q.weight": good})
+    missed = compute_base_norms(lora, _base_spec(tmp_path / "underscore"))
+    assert missed["base_norm"][0][0] is None
+    assert missed["base_error"] == "No LoRA module matched a base weight"
+
+    dotted = str(tmp_path / "dotted.safetensors")
+    prefix = "diffusion_model.layers.0.attention.to_q"
+    _save(dotted, _pair(prefix, down, up, torch.tensor(2.0)))
+    _save_single_base(tmp_path / "shape", {"layers.0.attention.to_q.weight": torch.randn(3, 3)})
+    wrong = compute_base_norms(dotted, _base_spec(tmp_path / "shape"))
+    assert wrong["base_norm"][0][0] is None
+    assert wrong["base_error"] == "No LoRA module matched a base weight"
+
+    _save_single_base(
+        tmp_path / "ambiguous",
+        {
+            "layers.0.attention.to_q.weight": good,
+            "diffusion_model.layers.0.attention.to_q.weight": other,
+        },
+    )
+    ambiguous = compute_base_norms(dotted, _base_spec(tmp_path / "ambiguous"))
+    assert ambiguous["base_norm"][0][0] is None
+    assert ambiguous["base_error"] is None
+    assert ambiguous["base_path"]
+
+    _save_single_base(
+        tmp_path / "nan",
+        {"layers.0.attention.to_q.weight": torch.tensor([[float("nan"), 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]])},
+    )
+    nonfinite = compute_base_norms(dotted, _base_spec(tmp_path / "nan"))
+    assert nonfinite["base_norm"][0][0] is None
+    assert nonfinite["base_rms"][0][0] is None
+    assert nonfinite["base_error"] is None
+
+
+def test_quantized_base_and_missing_checkpoint(tmp_path):
+    lora = str(tmp_path / "lora.safetensors")
+    prefix = "diffusion_model.layers.0.attention.to_q"
+    _save(lora, _pair(prefix, torch.randn(2, 3), torch.randn(4, 2), torch.tensor(2.0)))
+    _save_single_base(
+        tmp_path / "float8",
+        {"layers.0.attention.to_q.weight": torch.zeros(4, 3, dtype=torch.float8_e4m3fn)},
+    )
+    quantized = compute_base_norms(lora, _base_spec(tmp_path / "float8"))
+    assert quantized["base_norm"][0][0] is None
+    assert "quantized" in quantized["base_error"]
+
+    missing = compute_base_norms(lora, {"reference": str(tmp_path / "absent"), "arch": "zimage"})
+    assert missing["base_path"] is None
+    assert "not found" in missing["base_error"]
+
+    unsupported = compute_base_norms(lora, {"reference": str(tmp_path), "arch": "flux"})
+    assert "not supported" in unsupported["base_error"]
+
+
+def test_base_norms_cli(tmp_path):
+    lora = str(tmp_path / "lora.safetensors")
+    weight = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    _save(
+        lora,
+        _ab_pair("diffusion_model.layers.0.attention.to_q", torch.eye(2, 4), torch.eye(3, 2)),
+    )
+    _save_single_base(tmp_path / "base", {"layers.0.attention.to_q.weight": weight})
+    spec = json.dumps(_base_spec(tmp_path / "base"))
+    done = subprocess.run(
+        [sys.executable, _SCRIPT, "--base-norms", lora, spec],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    payload = json.loads(done.stdout)
+    assert payload["base_norm"][0][0] == pytest.approx(float(torch.linalg.norm(weight)))
+    assert "relative_update" not in payload
+
+    usage = subprocess.run(
+        [sys.executable, _SCRIPT, lora, spec],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert usage.returncode == 2
 
 
 @pytest.mark.skipif(not os.path.isfile(_FLOWER), reason="temp/flower.safetensors is not present")

@@ -16,7 +16,7 @@ type MetricHelp = {
 const SHARED_HELP = [
   'A snapshot of the newest saved LoRA file, not a chart over training steps. Each column is a model block (ordered by block name, then index). Each row is a module type inside the block, named after its keys in the file: q, k, v, and out are the attention query, key, value, and output projections; w1, w2, and w3 are the feed-forward projections.',
   'Each cell is the selected metric for one module. Color is linear from the smallest to the largest value on this map, so it compares cells only with each other. Brightness is relative size, not quality. If the whole map is one color, the values are close: read the scale to see whether they are small or large.',
-  'An empty cell has no value: the module does not exist in that block, or, for the ratio and the ranks, its up or down matrix is all zeros (usually at the start of training).',
+  'An empty cell has no value: the module does not exist in that block, or, for the ratio and the ranks, its up or down matrix is all zeros (usually at the start of training). For relative update, empty also means the original weight could not be used. A real zero update is shown as 0.',
 ];
 
 const METRICS: { id: string; label: string; help: MetricHelp }[] = [
@@ -32,6 +32,22 @@ const METRICS: { id: string; label: string; help: MetricHelp }[] = [
         'A few cells much larger than the rest: those modules took most of the update. If your samples look right, leave them. If the change shows up in the wrong place, train fewer steps or lower the learning rate.',
         'Values on the scale stay close to zero late in training: the update is still small everywhere. Train longer or raise the learning rate.',
         'Values on the scale are large and the samples look like copies of the training images: stop earlier or lower the learning rate. The colors alone cannot say this. They only compare cells with each other.',
+      ],
+    },
+  },
+  {
+    id: 'relative_update',
+    label: 'Relative update (%)',
+    help: {
+      paragraphs: [
+        '100 × ||ΔW||_F / ||W₀||_F. W₀ is the original projection this LoRA adds to, read from the base checkpoint before quantization or adapters. The percentage says how large the update norm is next to that projection\'s own norm. It is not the change in the model output, and it is not a recommended learning rate.',
+        'The same percentage in two cells is the same fraction of each projection\'s weight norm, so a large matrix and a small one can be compared. Color still only compares cells on this map. The tooltip also shows the base RMS, the root-mean-square of W₀.',
+        'An empty cell means the original weight was missing, ambiguous, the wrong shape, non-finite, or effectively zero, or the update scale is unknown. Zero means the update norm is zero and the original weight was read. A larger percentage is not automatically too high: that projection may have learned more of the task.',
+      ],
+      actions: [
+        'Compare one module type across blocks, and compare a later save with an earlier one, before changing a learning rate. A cell that stays far above the others is a candidate for a lower rate. One that stays near zero is a candidate for a higher rate.',
+        'Check a candidate with a short A/B run at the new rate, using the same prompts and seeds. Keep the rate whose samples look right. This map does not choose the rate.',
+        'If the note under the scale says the base was not read, these percentages are unavailable. The other metrics still describe the LoRA file alone.',
       ],
     },
   },
@@ -83,10 +99,16 @@ const METRICS: { id: string; label: string; help: MetricHelp }[] = [
 
 function formatNum(value: number) {
   if (!Number.isFinite(value)) return '';
+  if (value === 0) return '0';
   if (Math.abs(value) >= 1000) return value.toFixed(0);
   if (Math.abs(value) >= 10) return value.toFixed(3);
   if (Math.abs(value) >= 1) return value.toFixed(4);
   return value.toPrecision(4);
+}
+
+function formatMetric(value: number, metricId: string) {
+  const text = formatNum(value);
+  return metricId === 'relative_update' ? `${text}%` : text;
 }
 
 function heatColor(t: number) {
@@ -111,6 +133,7 @@ export default function JobHeatmapGraph({ job }: Props) {
   const rows = data?.rows ?? [];
   const cols = data?.cols ?? [];
   const matrix = data?.metrics?.[metric] ?? null;
+  const rmsMatrix = data?.base_rms ?? null;
 
   const range = useMemo(() => {
     if (!matrix) return null;
@@ -201,6 +224,8 @@ export default function JobHeatmapGraph({ job }: Props) {
                     typeIndex={typeIndex}
                     layers={rows}
                     matrix={matrix}
+                    rmsMatrix={rmsMatrix}
+                    metric={metric}
                     range={range}
                     onTip={setTip}
                   />
@@ -238,8 +263,8 @@ export default function JobHeatmapGraph({ job }: Props) {
                   style={{ background: `linear-gradient(to right, ${heatColor(0)}, ${heatColor(1)})` }}
                 />
                 <div className="mt-1 flex justify-between text-[11px] text-gray-400">
-                  <span>{formatNum(range.min)}</span>
-                  <span>{formatNum(range.max)}</span>
+                  <span>{formatMetric(range.min, metric)}</span>
+                  <span>{formatMetric(range.max, metric)}</span>
                 </div>
               </div>
             ) : (
@@ -251,6 +276,15 @@ export default function JobHeatmapGraph({ job }: Props) {
                 {file.step != null ? ` · step ${file.step}` : ''}
                 {file.mtime_ms ? ` · ${formatStamp(file.mtime_ms)}` : ''}
               </div>
+            )}
+            {data?.available && data.base?.path && (
+              <div className="mt-2 text-[11px] text-gray-400 break-all">
+                Base: {data.base.path}
+                {data.base.verified_snapshot ? '' : ' · configured base, not a verified historical snapshot'}
+              </div>
+            )}
+            {data?.available && data.base_error && (
+              <div className="mt-2 text-[11px] text-amber-300 break-all">{data.base_error}</div>
             )}
           </div>
         </div>
@@ -291,6 +325,8 @@ function TypeRow({
   typeIndex,
   layers,
   matrix,
+  rmsMatrix,
+  metric,
   range,
   onTip,
 }: {
@@ -298,6 +334,8 @@ function TypeRow({
   typeIndex: number;
   layers: string[];
   matrix: (number | null)[][];
+  rmsMatrix: (number | null)[][] | null;
+  metric: string;
   range: { min: number; max: number } | null;
   onTip: (tip: { text: string; x: number; y: number } | null) => void;
 }) {
@@ -308,9 +346,12 @@ function TypeRow({
       </div>
       {layers.map((layer, layerIndex) => {
         const value = matrix[layerIndex]?.[typeIndex] ?? null;
+        const rms = rmsMatrix?.[layerIndex]?.[typeIndex] ?? null;
         const t = value == null || range == null ? 0 : range.max === range.min ? 1 : (value - range.min) / (range.max - range.min);
         const background = value == null ? 'rgba(255,255,255,0.04)' : heatColor(t);
-        const label = value == null ? `${layer} · ${typeName}: n/a` : `${layer} · ${typeName}: ${formatNum(value)}`;
+        const valueText = value == null ? 'n/a' : formatMetric(value, metric);
+        const rmsText = rms != null && Number.isFinite(rms) ? ` · Base RMS ${formatNum(rms)}` : '';
+        const label = `${layer} · ${typeName}: ${valueText}${rmsText}`;
         return (
           <div
             key={layer}

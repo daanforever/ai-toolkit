@@ -12,12 +12,24 @@ export interface HeatmapFileInfo {
   epoch: number | null;
 }
 
+export interface HeatmapBaseInfo {
+  reference: string;
+  path: string | null;
+  source: 'name_or_path' | 'sampling_name_or_path';
+  config_source: 'yaml' | 'database';
+  pinned: boolean;
+  verified_snapshot: boolean;
+}
+
 export interface HeatmapData {
   available: boolean;
   file?: HeatmapFileInfo;
   rows?: string[];
   cols?: string[];
   metrics?: Record<string, (number | null)[][]>;
+  base_rms?: (number | null)[][];
+  base?: HeatmapBaseInfo | null;
+  base_error?: string | null;
 }
 
 export type HeatmapStatus = 'idle' | 'loading' | 'success' | 'error';
