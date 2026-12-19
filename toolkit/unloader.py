@@ -775,11 +775,6 @@ def _remount_secondary_owners_after_text_cache(
             _move_owner_to_device(name, module, target)
 
 
-def _prefer_turbo_restore(model: Any) -> bool:
-    """Turbo restore when canonical ``_train_on_turbo`` intent is set."""
-    return bool(getattr(model, "_train_on_turbo", False))
-
-
 def _flush_after_dit_park(model: Any) -> None:
     """Release the parked DiT's CUDA blocks before the active DiT is hosted."""
     flusher = getattr(model, "_flush_cuda", None)
@@ -849,20 +844,6 @@ def _restore_normal_train_layout(model: Any, device: Union[torch.device, str]) -
             _move_network_owner_to_device("network", network, target, model=model)
 
 
-def _restore_turbo_train_layout(model: Any) -> None:
-    if not hasattr(model, "apply_turbo_teacher_mode"):
-        raise RuntimeError(
-            "text-cache residency lifecycle: turbo restore requested but model has no "
-            "apply_turbo_teacher_mode hook"
-        )
-    try:
-        model.apply_turbo_teacher_mode(True)
-    except Exception as exc:
-        raise RuntimeError(
-            f"text-cache residency: failed turbo restore via apply_turbo_teacher_mode: {exc}"
-        ) from exc
-
-
 def enter_text_cache_residency(
     model: Any,
     device: Optional[Union[torch.device, str]] = None,
@@ -909,12 +890,11 @@ def exit_text_cache_residency(
     model: Any,
     device: Optional[Union[torch.device, str]] = None,
 ) -> None:
-    """Restore normal or turbo train layout after TE unload/offload.
+    """Restore train layout after TE unload/offload.
 
     Refuses to remount CUDA train owners while any live or stashed real TE remains
     on CUDA. Second exit while inactive is a documented no-op.
-    Turbo when canonical ``_train_on_turbo`` is set and ``apply_turbo_teacher_mode``
-    exists; otherwise normal (main/network active, sampling CPU). Primary
+    Restores main/network active and sampling CPU. Primary
     auxiliaries return to exact pre-enter devices from the lifecycle snapshot.
     Success clears the snapshot; failure keeps active + snapshot for retry.
     """
@@ -939,10 +919,7 @@ def exit_text_cache_residency(
         return
 
     # On failure leave active/snapshot for retry (TE stays off CUDA).
-    if _prefer_turbo_restore(model):
-        _restore_turbo_train_layout(model)
-    else:
-        _restore_normal_train_layout(model, target)
+    _restore_normal_train_layout(model, target)
     _restore_aux_owners_from_snapshot(model)
     _remount_secondary_owners_after_text_cache(model, target)
     # Shared sampling/main LoRA may skip force_to; refresh plain torch_multiplier tensors.

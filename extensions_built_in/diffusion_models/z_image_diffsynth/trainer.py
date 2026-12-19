@@ -10,8 +10,6 @@ from toolkit.extension import Extension
 from toolkit.lora_special import lora_effective_alpha, lora_scale
 from toolkit.print import print_acc
 from extensions_built_in.sd_trainer.DiffusionTrainer import DiffusionTrainer
-from extensions_built_in.sd_trainer.SDTrainer import batch_num_samples
-from .turbo_lora import format_turbo_lora_weight, run_imitation_pass
 from .model import _disable_network_merge_in
 from .stable_lora import (
     STABLE_LORA_STATE_FILENAME,
@@ -166,47 +164,6 @@ class ZImageDiffSynthTrainer(DiffusionTrainer):
                     "(official Turbo uses static shift); true is not allowed."
                 )
 
-        turbo_teacher = bool(getattr(tc, "turbo_teacher_weight", False))
-        if turbo_teacher:
-            if getattr(tc, "timestep_type", None) != "turbo_prior":
-                raise ValueError(
-                    "turbo_teacher_weight=true requires train.timestep_type=turbo_prior "
-                    f"(got {getattr(tc, 'timestep_type', None)!r})."
-                )
-            if use_diffsynth_training_loop:
-                raise ValueError(
-                    "turbo_teacher_weight=true requires use_diffsynth_training_loop=false "
-                    "(toolkit path); DiffSynth training loop is not allowed."
-                )
-            sampling_path = getattr(self.model_config, "sampling_name_or_path", None)
-            if not sampling_path:
-                raise ValueError(
-                    "turbo_teacher_weight=true requires model.sampling_name_or_path "
-                    "(Z-Image-Turbo / _sampling_transformer)."
-                )
-
-        if getattr(tc, "turbo_lora", False) is True:
-            opt = getattr(tc, "optimizer", None)
-            if not isinstance(opt, str) or opt.lower() != "adafactor":
-                raise ValueError(
-                    "turbo_lora=true requires train.optimizer='adafactor' "
-                    f"(got {opt!r})."
-                )
-            sampling_path = getattr(self.model_config, "sampling_name_or_path", None)
-            if not sampling_path:
-                raise ValueError(
-                    "turbo_lora=true requires model.sampling_name_or_path "
-                    "(Z-Image-Turbo / _sampling_transformer)."
-                )
-            if getattr(tc, "turbo_teacher_weight", False) is True:
-                raise ValueError(
-                    "turbo_lora=true is incompatible with train.turbo_teacher_weight=true."
-                )
-            if getattr(tc, "cache_text_embeddings", False) is not True:
-                raise ValueError(
-                    "turbo_lora=true requires train.cache_text_embeddings=true."
-                )
-
         self.use_diffsynth_training_loop = use_diffsynth_training_loop
         self._requested_use_dynamic_shifting = use_dynamic_shifting
         self.use_dynamic_shifting = use_dynamic_shifting
@@ -322,68 +279,6 @@ class ZImageDiffSynthTrainer(DiffusionTrainer):
         super().apply_runtime_timestep_type()
         self._refresh_dynamic_shifting_runtime()
 
-    def apply_runtime_turbo_teacher_mode(self, enabled: bool) -> None:
-        """Flip train.turbo_teacher_weight and pin DiT residency at runtime."""
-        enabled = bool(enabled)
-        if enabled:
-            if getattr(self.train_config, "timestep_type", None) != "turbo_prior":
-                raise ValueError(
-                    "turbo_teacher_weight=true requires train.timestep_type=turbo_prior "
-                    f"(got {getattr(self.train_config, 'timestep_type', None)!r})."
-                )
-            if getattr(self, "use_diffsynth_training_loop", False):
-                raise ValueError(
-                    "turbo_teacher_weight=true requires use_diffsynth_training_loop=false "
-                    "(toolkit path); DiffSynth training loop is not allowed."
-                )
-            sampling_path = getattr(self.model_config, "sampling_name_or_path", None)
-            if not sampling_path:
-                raise ValueError(
-                    "turbo_teacher_weight=true requires model.sampling_name_or_path "
-                    "(Z-Image-Turbo / _sampling_transformer)."
-                )
-            sd = getattr(self, "sd", None)
-            if sd is not None and getattr(sd, "_sampling_transformer", None) is None:
-                raise ValueError(
-                    "turbo_teacher_weight=true requires a loaded sampling transformer "
-                    "(set model.sampling_name_or_path to Z-Image-Turbo)."
-                )
-        sd = getattr(self, "sd", None)
-        if sd is not None:
-            sd.apply_turbo_teacher_mode(enabled)
-            self.network = sd.network
-        self.train_config.turbo_teacher_weight = enabled
-
-    def hook_train_loop(self, batch):
-        """Concept loop, then one imitation backward per microbatch when enabled."""
-        turbo_lora = getattr(self.train_config, "turbo_lora", False) is True
-        if turbo_lora:
-            if not getattr(self, "_turbo_lora_announced", False):
-                weight = format_turbo_lora_weight(self.train_config.turbo_lora_weight)
-                slots = self.train_config.turbo_prior_steps
-                print_acc(
-                    f"[zimage_diffsynth] turbo_lora=true weight={weight} slots={slots}"
-                )
-                self._turbo_lora_announced = True
-            self._turbo_lora_mse_terms = []
-        loss_dict = super().hook_train_loop(batch)
-        if turbo_lora:
-            total = 0.0
-            weighted = 0.0
-            for mse, n_samples in self._turbo_lora_mse_terms:
-                weighted += mse * n_samples
-                total += n_samples
-            loss_dict["turbo_lora"] = weighted / total
-        return loss_dict
-
-    def _after_train_single_accumulation(self, batch, microbatch_scale: float) -> None:
-        if getattr(self.train_config, "turbo_lora", False) is not True:
-            return
-        residual_mse = run_imitation_pass(self, batch, microbatch_scale)
-        self._turbo_lora_mse_terms.append(
-            (float(residual_mse.detach()), batch_num_samples(batch))
-        )
-
     def hook_before_optimizer_step(self):
         """Shrink LoRA A when ``stable_lora_shrink`` is not 0. See ``stable_lora.py``."""
         super().hook_before_optimizer_step()
@@ -460,7 +355,6 @@ class ZImageDiffSynthTrainer(DiffusionTrainer):
                 (
                     getattr(sd, "network", None),
                     getattr(sd, "_sampling_network", None),
-                    getattr(sd, "_saved_train_network", None),
                 )
             )
         networks = []
@@ -641,23 +535,10 @@ class ZImageDiffSynthTrainer(DiffusionTrainer):
         Run SDTrainer.setup (including optional text-encoder unload), then place main vs sampling
         transformers before baseline sampling / ``set_device_state`` at loop start.
         """
-        sd = getattr(self, "sd", None)
-        # Canonical turbo intent for text-cache exit restore. Do NOT call
-        # apply_turbo_teacher_mode yet: that remounts sampling DiT while the real TE
-        # is still on CUDA (~8GB + ~6GB peak). Exit reads ``_train_on_turbo``.
-        # Always assign bool so a False path clears any stale True intent.
-        if sd is not None:
-            sd._train_on_turbo = bool(
-                getattr(self.train_config, "turbo_teacher_weight", False)
-            )
         super(DiffusionTrainer, self).hook_before_train_loop()
         sd = getattr(self, "sd", None)
         if sd is not None:
-            # Exclusive pin only: do not _move_main_network before apply (co-resides
-            # with Turbo when turbo_teacher_weight=true; CPU no-op cannot undo).
-            sd.apply_turbo_teacher_mode(
-                bool(getattr(self.train_config, "turbo_teacher_weight", False))
-            )
+            sd._restore_train_residency()
             self.network = sd.network
             _disable_network_merge_in(sd)
             sd.gradient_checkpointing = bool(

@@ -327,35 +327,11 @@ const docs: { [key: string]: ConfigDoc } = {
       </>
     ),
   },
-  'train.turbo_prior_steps': {
-    title: 'Turbo Prior Steps',
-    description: (
-      <>
-        Used when <code>timestep_type</code> is <code>turbo_prior</code>. Number of Turbo schedule slots (default <code>8</code>). Keep in lockstep with sample steps for Turbo models.
-      </>
-    ),
-  },
-  'train.turbo_t_jitter': {
-    title: 'Turbo T Jitter',
-    description: (
-      <>
-        Used when <code>timestep_type</code> is <code>turbo_prior</code>. Start of Voronoi jitter anneal around each Turbo slot in <code>[0, 1]</code> (default <code>0.5</code>). Anneals to <code>turbo_t_jitter_end</code> over training steps. <code>0</code> pins exact slot centers. The last slot does not jitter toward <code>t → 0</code>.
-      </>
-    ),
-  },
   'train.turbo_t_jitter_end': {
     title: 'Turbo T Jitter End',
     description: (
       <>
-        Used when <code>timestep_type</code> is <code>turbo_prior</code>. End of Voronoi jitter anneal in <code>[0, 1]</code> (default <code>0</code>). Effective jitter is <code>lerp(turbo_t_jitter, turbo_t_jitter_end, step / (steps - 1))</code>.
-      </>
-    ),
-  },
-  'train.turbo_teacher_weight': {
-    title: 'Train on Turbo',
-    description: (
-      <>
-        Boolean. Default <code>false</code>: flow-match on base Z-Image + LoRA with <code>turbo_prior</code> t-grid (Turbo DiT on CPU). <code>true</code>: train LoRA on the Z-Image-Turbo sampling DiT only (one DiT on GPU; no MSE teacher). Requires <code>timestep_type: turbo_prior</code> and <code>model.sampling_name_or_path</code>. Editable live in Runtime config (residency swap).
+        Used when <code>timestep_type</code> is <code>turbo_prior</code>. End of Voronoi jitter anneal in <code>[0, 1]</code> (default <code>0</code>). Effective jitter is <code>lerp(0.5, turbo_t_jitter_end, step / (steps - 1))</code>.
       </>
     ),
   },

@@ -141,7 +141,6 @@ def _stub_model(*, batch=True, sampling_on="cuda"):
     model.torch_dtype = torch.float32
     model._sampling_transformer = object()
     model._sampling_in_batch_generate = batch
-    model._train_on_turbo = False
     model.model = SimpleNamespace(to=MagicMock())
     model.print_and_status_update = lambda msg: logs.append(str(msg))
 
@@ -157,7 +156,8 @@ def _stub_model(*, batch=True, sampling_on="cuda"):
 
     model._move_sampling_transformer = _move
     model._flush_cuda = _flush
-    model.apply_turbo_teacher_mode = MagicMock()
+    model._park_base_dit_and_lora = lambda: False
+    model._restore_train_residency = MagicMock()
     return model, events, logs, residency
 
 

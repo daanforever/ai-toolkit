@@ -160,17 +160,6 @@ export default function JobRuntimeConfig({ job, onRefresh }: JobRuntimeConfigPro
   const showGaussianPeak2 =
     contentOrStyle === 'gaussian_bimodal' || timestepWeighting === 'gaussian_bimodal';
   const showFixedCycle = contentOrStyle === 'fixed_cycle';
-  const showTurboPrior = timestepType === 'turbo_prior';
-  const turboPriorSteps =
-    trainAny?.turbo_prior_steps != null && Number.isInteger(Number(trainAny.turbo_prior_steps))
-      ? Number(trainAny.turbo_prior_steps)
-      : 8;
-  const turboTJitter =
-    trainAny?.turbo_t_jitter != null && Number.isFinite(Number(trainAny.turbo_t_jitter))
-      ? Number(trainAny.turbo_t_jitter)
-      : 0.5;
-  const turboTeacherWeight =
-    trainAny?.turbo_teacher_weight === true || trainAny?.turbo_teacher_weight === 1;
   const [fixedCycleTimestepsInput, setFixedCycleTimestepsInput] = useState(() => {
     const p = parseJobConfig(job.job_config);
     const t = p?.config?.process?.[0]?.train as Record<string, unknown> | undefined;
@@ -398,28 +387,6 @@ export default function JobRuntimeConfig({ job, onRefresh }: JobRuntimeConfigPro
       tr.fixed_cycle_weight_sigma = fixedCycleWeightSigma;
     }
 
-    if (timestepType === 'turbo_prior') {
-      if (!Number.isInteger(turboPriorSteps) || turboPriorSteps < 1) {
-        setApplyStatus('error');
-        setErrorMessage('Turbo prior steps must be an integer ≥ 1');
-        return;
-      }
-      if (!Number.isFinite(turboTJitter) || turboTJitter < 0 || turboTJitter > 1) {
-        setApplyStatus('error');
-        setErrorMessage('Turbo t jitter must be a finite number in [0, 1]');
-        return;
-      }
-      if (typeof turboTeacherWeight !== 'boolean') {
-        setApplyStatus('error');
-        setErrorMessage('Turbo teacher weight must be a boolean');
-        return;
-      }
-      const tr = process.train as Record<string, unknown>;
-      tr.turbo_prior_steps = turboPriorSteps;
-      tr.turbo_t_jitter = turboTJitter;
-      tr.turbo_teacher_weight = turboTeacherWeight;
-    }
-
     let linearAlphaToSend: number | undefined;
     if (
       process.model?.arch === ZIMAGE_DIFFSYNTH_ARCH &&
@@ -484,9 +451,6 @@ export default function JobRuntimeConfig({ job, onRefresh }: JobRuntimeConfigPro
         fixed_cycle_seed?: number | null;
         fixed_cycle_weight_peak_timesteps?: number[] | null;
         fixed_cycle_weight_sigma?: number;
-        turbo_prior_steps?: number;
-        turbo_t_jitter?: number;
-        turbo_teacher_weight?: boolean;
         linear_alpha?: number;
       } = {
         weight_decay: weightDecay,
@@ -545,12 +509,6 @@ export default function JobRuntimeConfig({ job, onRefresh }: JobRuntimeConfigPro
         patchBody.fixed_cycle_weight_sigma = tr.fixed_cycle_weight_sigma as number;
       }
 
-      if (timestepType === 'turbo_prior') {
-        const tr = process.train as Record<string, unknown>;
-        patchBody.turbo_prior_steps = tr.turbo_prior_steps as number;
-        patchBody.turbo_t_jitter = tr.turbo_t_jitter as number;
-        patchBody.turbo_teacher_weight = tr.turbo_teacher_weight as boolean;
-      }
       if (linearAlphaToSend != null) {
         patchBody.linear_alpha = linearAlphaToSend;
       }
@@ -609,9 +567,6 @@ export default function JobRuntimeConfig({ job, onRefresh }: JobRuntimeConfigPro
     fixedCycleWeightPeaksStr,
     fixedCycleSeedStr,
     fixedCycleWeightSigma,
-    turboPriorSteps,
-    turboTJitter,
-    turboTeacherWeight,
     linearAlpha,
   ]);
 
@@ -902,65 +857,6 @@ export default function JobRuntimeConfig({ job, onRefresh }: JobRuntimeConfigPro
             </select>
           </div>
         </div>
-
-        {showTurboPrior ? (
-          <div className="flex items-end gap-4 flex-wrap">
-            <div className="space-y-2 flex-1 min-w-[140px]">
-              <p className="text-xs text-gray-400">Turbo prior steps</p>
-              <input
-                type="number"
-                step={1}
-                min={1}
-                placeholder="e.g. 8"
-                value={turboPriorSteps}
-                onChange={(e) => {
-                  const v = parseInt(e.target.value, 10);
-                  if (Number.isInteger(v) && v >= 1) {
-                    setValue(v, `${TRAIN_PATH}.turbo_prior_steps`);
-                    setApplyStatus('idle');
-                  }
-                }}
-                className="w-full rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-gray-200 placeholder-gray-500 focus:border-blue-500 focus:outline-none"
-              />
-            </div>
-            <div className="space-y-2 flex-1 min-w-[140px]">
-              <p className="text-xs text-gray-400">Turbo t jitter</p>
-              <input
-                type="number"
-                step="0.01"
-                min={0}
-                max={1}
-                placeholder="e.g. 0.5"
-                value={turboTJitter}
-                onChange={(e) => {
-                  const v = parseFloat(e.target.value);
-                  if (Number.isFinite(v) && v >= 0 && v <= 1) {
-                    setValue(v, `${TRAIN_PATH}.turbo_t_jitter`);
-                    setApplyStatus('idle');
-                  }
-                }}
-                className="w-full rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-gray-200 placeholder-gray-500 focus:border-blue-500 focus:outline-none"
-              />
-            </div>
-            <div className="space-y-2 flex-1 min-w-[140px] flex items-center gap-2">
-              <p className="text-xs text-gray-400">Train on Turbo</p>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={turboTeacherWeight}
-                onClick={() => {
-                  setValue(!turboTeacherWeight, `${TRAIN_PATH}.turbo_teacher_weight`);
-                  setApplyStatus('idle');
-                }}
-                className={`relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2 focus:ring-offset-gray-900 ${turboTeacherWeight ? 'bg-blue-600' : 'bg-gray-600'}`}
-              >
-                <span
-                  className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition-transform ${turboTeacherWeight ? 'translate-x-5' : 'translate-x-1'}`}
-                />
-              </button>
-            </div>
-          </div>
-        ) : null}
 
         <div className="flex items-end gap-4 flex-wrap">
           <div className="space-y-2 flex-1 min-w-[140px]">

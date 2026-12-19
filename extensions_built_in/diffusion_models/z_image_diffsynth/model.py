@@ -200,9 +200,6 @@ class ZImageDiffSynthModel(BaseModel):
         # When True, we are inside our generate_images(); device moves are done
         # once there (main→CPU, sampling→GPU before loop; restore in finally).
         self._sampling_in_batch_generate = False
-        # Train on Turbo DiT (+ sampling LoRA) when turbo_teacher_weight is true.
-        self._train_on_turbo = False
-        self._saved_train_network = None
         # Enable gradient checkpointing by default for DiffSynth DiT to
         # reduce peak VRAM usage during training forwards.
         self.gradient_checkpointing = True
@@ -409,7 +406,7 @@ class ZImageDiffSynthModel(BaseModel):
         return self._move_sampling_transformer("cpu")
 
     def _enable_dit_gradient_checkpointing(self, dit) -> None:
-        """Turn on Diffusers/module GC so Turbo train does not dump full activations."""
+        """Turn on Diffusers/module GC so train does not dump full activations."""
         if dit is None or not getattr(self, "gradient_checkpointing", False):
             return
         if hasattr(dit, "enable_gradient_checkpointing"):
@@ -417,68 +414,12 @@ class ZImageDiffSynthModel(BaseModel):
         elif hasattr(dit, "gradient_checkpointing"):
             dit.gradient_checkpointing = True
 
-    def apply_turbo_teacher_mode(self, enabled: bool) -> None:
-        """Exclusive DiT pin: inactive on CPU + flush, then active on CUDA."""
-        enabled = bool(enabled)
-        self._train_on_turbo = enabled
-        if enabled:
-            parked = self._park_base_dit_and_lora()
-            if parked:
-                self._flush_cuda()
-            self._move_sampling_transformer(self.device_torch)
-            sampling_net = getattr(self, "_sampling_network", None)
-            self._force_network_to(sampling_net, self.device_torch)
-            dit, _ = self._dit_for_train_forward()
-            self._enable_dit_gradient_checkpointing(dit)
-            if (
-                sampling_net is not None
-                and getattr(self, "network", None) is not None
-                and self.network is not sampling_net
-            ):
-                if getattr(self, "_saved_train_network", None) is None:
-                    self._saved_train_network = self.network
-                self.network = sampling_net
-            return
-
+    def _restore_train_residency(self) -> None:
+        """Park sampling DiT, then host the base train DiT."""
         parked = self._park_sampling_dit_and_lora()
-        saved = getattr(self, "_saved_train_network", None)
-        if saved is not None:
-            sampling_net = getattr(self, "_sampling_network", None)
-            if sampling_net is not None and self.network is sampling_net:
-                self._force_network_to(sampling_net, "cpu")
-            self.network = saved
-            self._saved_train_network = None
         if parked:
             self._flush_cuda()
         self._move_main_network(self.device_torch)
-
-    def predict_noise(self, *args, **kwargs):
-        """Block BaseModel from remounting parked base DiT while training on Turbo.
-
-        ``BaseModel.predict_noise`` does ``if self.unet.device != device: unet.to(cuda)``.
-        With ``turbo_teacher_weight=true`` the base unet is intentionally on CPU, so that
-        remount undoes exclusive pin every step (~0.7s D2H + flush) and matches the
-        observed RAM↔VRAM sawtooth / low GPU util.
-        """
-        if not getattr(self, "_train_on_turbo", False):
-            return super().predict_noise(*args, **kwargs)
-        unet = self.unet
-        if unet is None:
-            return super().predict_noise(*args, **kwargs)
-        orig_to = unet.to
-
-        def _to_guard(*a, **kw):
-            dit = getattr(unet, "_inner_dit", None) or unet
-            target = _resolve_target_device(dit, *a, **kw)
-            if target is not None and torch.device(target).type == "cuda":
-                return unet
-            return orig_to(*a, **kw)
-
-        unet.to = _to_guard  # type: ignore[method-assign]
-        try:
-            return super().predict_noise(*args, **kwargs)
-        finally:
-            unet.to = orig_to  # type: ignore[method-assign]
 
     def _base_state_targets_cuda(self, state) -> bool:
         if not isinstance(state, dict):
@@ -491,21 +432,16 @@ class ZImageDiffSynthModel(BaseModel):
     def set_device_state(self, state):
         """Presets move ``unet`` (base DiT) to CUDA and would co-reside with sampling.
 
-        Keep base on CPU when training on Turbo **or** during batch
-        ``generate_images`` (``_sampling_in_batch_generate``): the generate
-        preset would otherwise remount main DiT while sampling DiT is on CUDA.
+        Keep base on CPU during batch ``generate_images``
+        (``_sampling_in_batch_generate``): the generate preset would otherwise
+        remount main DiT while sampling DiT is on CUDA.
         When the base is the active DiT and the preset targets CUDA, park
         sampling (flush only if that park moved weights) before ``unet.to``.
         After the preset (``set_device_state`` runs after ``hook_before_train_loop``).
-        Skip turbo remount while text-cache residency is active so TE-only encode
-        never co-resides with sampling DiT.
         """
         import copy
 
-        pin_base_cpu = bool(
-            getattr(self, "_train_on_turbo", False)
-            or getattr(self, "_sampling_in_batch_generate", False)
-        )
+        pin_base_cpu = bool(getattr(self, "_sampling_in_batch_generate", False))
         if isinstance(state, dict) and pin_base_cpu:
             state = copy.deepcopy(state)
             unet_state = dict(state.get("unet") or {})
@@ -516,10 +452,6 @@ class ZImageDiffSynthModel(BaseModel):
             if parked:
                 self._flush_cuda()
         super().set_device_state(state)
-        if getattr(self, "_train_on_turbo", False) and not getattr(
-            self, "_text_cache_residency_active", False
-        ):
-            self.apply_turbo_teacher_mode(True)
 
     def _host_sampling_dit(self) -> None:
         """Park the base DiT, then host the sampling DiT. Flush only if the park moved weights."""
@@ -537,19 +469,6 @@ class ZImageDiffSynthModel(BaseModel):
 
     def _dit_for_train_forward(self):
         """Return (dit, is_diffusers) for the active train forward path."""
-        if getattr(self, "_train_on_turbo", False):
-            st = getattr(self, "_sampling_transformer", None)
-            if st is None:
-                raise ValueError(
-                    "turbo_teacher_weight=true requires a loaded sampling transformer "
-                    "(set model.sampling_name_or_path to Z-Image-Turbo)."
-                )
-            dit = getattr(st, "_inner_dit", None)
-            if dit is None:
-                dit = unwrap_model(st)
-                if hasattr(dit, "_inner_dit"):
-                    dit = dit._inner_dit
-            return dit, getattr(self, "_sampling_is_diffusers", False)
         return self._raw_dit, getattr(self, "_main_is_diffusers", False)
 
     def _log_device_state(self, label: str):
@@ -710,37 +629,18 @@ class ZImageDiffSynthModel(BaseModel):
         # Never move the active DiT onto CUDA while the other is still resident.
         # Never follow CPU latents onto the DiT while the trainer device is CUDA;
         # that silently runs the frozen base on CPU (~30 s/it).
-        train_on_turbo = getattr(self, "_train_on_turbo", False)
-        if train_on_turbo:
-            parked = self._park_base_dit_and_lora()
-            if (
-                isinstance(self.device_torch, torch.device)
-                and self.device_torch.type == "cuda"
-            ):
-                if parked:
-                    self._flush_cuda()
-                self._move_sampling_transformer(self.device_torch)
-            elif isinstance(latent_model_input, torch.Tensor):
-                self._move_sampling_transformer(latent_model_input.device)
-            else:
-                self._move_sampling_transformer(self.device_torch)
-            sampling_net = getattr(self, "_sampling_network", None)
-            if sampling_net is None:
-                sampling_net = getattr(self, "network", None)
-            self._force_network_to(sampling_net, self.device_torch)
+        parked = self._park_sampling_dit_and_lora()
+        if (
+            isinstance(self.device_torch, torch.device)
+            and self.device_torch.type == "cuda"
+        ):
+            if parked:
+                self._flush_cuda()
+            self._move_main_network(self.device_torch)
+        elif isinstance(latent_model_input, torch.Tensor):
+            self._place_training_dit(latent_model_input.device)
         else:
-            parked = self._park_sampling_dit_and_lora()
-            if (
-                isinstance(self.device_torch, torch.device)
-                and self.device_torch.type == "cuda"
-            ):
-                if parked:
-                    self._flush_cuda()
-                self._move_main_network(self.device_torch)
-            elif isinstance(latent_model_input, torch.Tensor):
-                self._place_training_dit(latent_model_input.device)
-            else:
-                self._place_training_dit(self.device_torch)
+            self._place_training_dit(self.device_torch)
 
         dit, is_diffusers = self._dit_for_train_forward()
         self._enable_dit_gradient_checkpointing(dit)
@@ -1052,7 +952,7 @@ class ZImageDiffSynthModel(BaseModel):
                 self.print_and_status_update(
                     "\n[zimage_diffsynth] standalone sampling: restoring train DiT residency"
                 )
-            self.apply_turbo_teacher_mode(getattr(self, "_train_on_turbo", False))
+            self._restore_train_residency()
 
     def generate_images(
         self,
@@ -1061,7 +961,6 @@ class ZImageDiffSynthModel(BaseModel):
     ):
         _disable_network_merge_in(self)
         saved_network = None
-        train_on_turbo = getattr(self, "_train_on_turbo", False)
         use_sampling = (
             hasattr(self, "_sampling_transformer")
             and self._sampling_transformer is not None
@@ -1101,13 +1000,13 @@ class ZImageDiffSynthModel(BaseModel):
                         self.print_and_status_update,
                         "zimage_diffsynth after batch restore",
                     ):
-                        if saved_network is not None and not train_on_turbo:
+                        if saved_network is not None:
                             self.network = saved_network
-                        self.apply_turbo_teacher_mode(train_on_turbo)
+                        self._restore_train_residency()
 
                     self._log_device_state("after batch restore")
         finally:
-            if saved_network is not None and not train_on_turbo:
+            if saved_network is not None:
                 self.network = saved_network
 
     def get_model_has_grad(self):

@@ -200,7 +200,7 @@ def _reject_cli_argv() -> None:
 
 
 def _effective_jitter(train_config, step_num: int) -> float:
-    start = float(getattr(train_config, "turbo_t_jitter", 0.5) or 0.0)
+    start = 0.5
     end = float(getattr(train_config, "turbo_t_jitter_end", 0.0) or 0.0)
     train_steps = int(getattr(train_config, "steps", 1) or 1)
     progress = float(step_num) / float(max(train_steps - 1, 1))
@@ -660,7 +660,7 @@ def _install_te_cache_vram_probe() -> None:
     _orig_cache_latents = LatentCachingMixin.cache_latents_all_latents
     _orig_force_to = ToolkitNetworkMixin.force_to
     _orig_load = ZImageDiffSynthModel.load_model
-    _orig_turbo = ZImageDiffSynthModel.apply_turbo_teacher_mode
+    _orig_turbo = ZImageDiffSynthModel._restore_train_residency
     _orig_gen = ZImageDiffSynthModel.generate_images
     _orig_set_state = ZImageDiffSynthModel.set_device_state
     _orig_set_preset = BaseModel.set_device_state_preset
@@ -736,10 +736,10 @@ def _install_te_cache_vram_probe() -> None:
                 _log_te_cache_vram("load_model:after_peak_reset", self)
         return out
 
-    def _turbo(self, enabled: bool):
-        _log_te_cache_vram(f"apply_turbo:before(enabled={bool(enabled)})", self)
-        out = _orig_turbo(self, enabled)
-        _log_te_cache_vram(f"apply_turbo:after(enabled={bool(enabled)})", self)
+    def _turbo(self):
+        _log_te_cache_vram("restore_train:before", self)
+        out = _orig_turbo(self)
+        _log_te_cache_vram("restore_train:after", self)
         return out
 
     def _gen(self, *args, **kwargs):
@@ -806,7 +806,7 @@ def _install_te_cache_vram_probe() -> None:
     LatentCachingMixin.cache_latents_all_latents = _cache_latents  # type: ignore[method-assign]
     ToolkitNetworkMixin.force_to = _force_to  # type: ignore[method-assign]
     ZImageDiffSynthModel.load_model = _load  # type: ignore[method-assign]
-    ZImageDiffSynthModel.apply_turbo_teacher_mode = _turbo  # type: ignore[method-assign]
+    ZImageDiffSynthModel._restore_train_residency = _turbo  # type: ignore[method-assign]
     ZImageDiffSynthModel.generate_images = _gen  # type: ignore[method-assign]
     ZImageDiffSynthModel.set_device_state = _set_state  # type: ignore[method-assign]
     BaseModel.set_device_state_preset = _set_preset  # type: ignore[method-assign]
@@ -1072,7 +1072,6 @@ def _assert_vram_acceptance(
     peak_alloc: int,
     device_total: int,
     *,
-    train_on_turbo: bool,
     quantize: bool = True,
 ) -> None:
     """Hard GREEN asserts on DiT residency + peak VRAM fraction.
@@ -1085,38 +1084,23 @@ def _assert_vram_acceptance(
             "Acceptance fail: no train-forward residency snaps "
             "(get_noise_prediction not exercised)"
         )
-    mode = "true" if train_on_turbo else "false"
     _log(
-        f"[vram] mode=turbo_teacher_weight={mode} "
-        f"residency_snaps={len(_TRAIN_RESIDENCY)} "
+        f"[vram] residency_snaps={len(_TRAIN_RESIDENCY)} "
         f"samples={_TRAIN_RESIDENCY[:3]}{'...' if len(_TRAIN_RESIDENCY) > 3 else ''}"
     )
     for main_s, samp_s in _TRAIN_RESIDENCY:
         main_cuda = main_s.startswith("cuda")
         samp_cuda = samp_s.startswith("cuda")
-        if train_on_turbo:
-            if main_cuda and samp_cuda:
-                raise RuntimeError(
-                    "Acceptance fail (turbo_teacher_weight=true): "
-                    "base+Turbo co-resident on CUDA during train forward "
-                    f"(main={main_s}, sampling={samp_s})"
-                )
-            if not samp_cuda:
-                raise RuntimeError(
-                    "Acceptance fail (turbo_teacher_weight=true): "
-                    f"Turbo not on CUDA during train forward (sampling={samp_s})"
-                )
-        else:
-            if samp_cuda:
-                raise RuntimeError(
-                    "Acceptance fail (turbo_teacher_weight=false): "
-                    f"Turbo on CUDA during train forward (sampling={samp_s})"
-                )
-            if not main_cuda:
-                raise RuntimeError(
-                    "Acceptance fail (turbo_teacher_weight=false): "
-                    f"base not on CUDA during train forward (main={main_s})"
-                )
+        if samp_cuda:
+            raise RuntimeError(
+                "Acceptance fail: "
+                f"Turbo on CUDA during train forward (sampling={samp_s})"
+            )
+        if not main_cuda:
+            raise RuntimeError(
+                "Acceptance fail: "
+                f"base not on CUDA during train forward (main={main_s})"
+            )
     if device_total <= 0:
         raise RuntimeError("Acceptance fail: CUDA device total memory unknown")
     frac = float(peak_alloc) / float(device_total)
@@ -1157,10 +1141,7 @@ def _assert_vram_acceptance(
             "Acceptance fail: sampling transformer moved during train forward "
             "after exclusive pin"
         )
-    if train_on_turbo:
-        _log("[vram] residency OK (Turbo CUDA, base off CUDA during train)")
-    else:
-        _log("[vram] residency OK (base CUDA, Turbo CPU during train)")
+    _log("[vram] residency OK (base CUDA, Turbo CPU during train)")
 
 
 def _print_t_histogram(n_steps: int = TURBO_PRIOR_STEPS) -> tuple[Counter, float]:
@@ -1242,10 +1223,8 @@ def _prepare_job_config(
     config = copy.deepcopy(recipe)
     process0 = config["config"]["process"][0]
     train = process0["train"]
-    train_on_turbo = bool(train.get("turbo_teacher_weight", False))
-    mode_tag = "turbo" if train_on_turbo else "base"
     batch_size = int(train.get("batch_size", 1) or 1)
-    train_name = f"zimage_diffsynth_sim_turbo_prior_{mode_tag}_b{batch_size}"
+    train_name = f"zimage_diffsynth_sim_turbo_prior_base_b{batch_size}"
     config["config"]["name"] = train_name
 
     output_root = work_root / "output"
@@ -1303,7 +1282,6 @@ def _train_lora(
     process0 = config["config"]["process"][0]
     train = process0["train"]
     model = process0["model"]
-    train_on_turbo = bool(train.get("turbo_teacher_weight", False))
     quantize = bool(model.get("quantize", True))
     _QUANTIZE_HARD_PEAK = bool(quantize)
     n_steps = int(train.get("steps", 1) or 1)
@@ -1341,8 +1319,7 @@ def _train_lora(
     mk = model.get("model_kwargs") or {}
     _log(
         f"[PHASE TRAIN] run_job: start "
-        f"(turbo_teacher_weight={train_on_turbo} "
-        f"profile={bool(profile)} quantize={quantize} "
+        f"(profile={bool(profile)} quantize={quantize} "
         f"steps={n_steps} rank={process0['network'].get('linear')} "
         f"res={process0['datasets'][0].get('resolution')} "
         f"dtype={train.get('dtype')} loader={mk.get('loader')} "
@@ -1381,7 +1358,6 @@ def _train_lora(
     _assert_vram_acceptance(
         peak_alloc,
         device_total,
-        train_on_turbo=train_on_turbo,
         quantize=quantize,
     )
 
@@ -1403,11 +1379,10 @@ def _assert_pass_artifacts(
     work_root: Path,
     batch_size: int,
     *,
-    train_on_turbo: bool,
     profile: bool = False,
     skip_first_sample: bool = True,
 ) -> None:
-    mode_tag = "turbo" if train_on_turbo else "base"
+    mode_tag = "base"
     train_name = f"zimage_diffsynth_sim_turbo_prior_{mode_tag}_b{batch_size}"
     save_dir = work_root / "output" / train_name
     candidates = list(save_dir.glob("*.safetensors"))
@@ -1453,14 +1428,9 @@ def _run_single_pass(
 ) -> None:
     process0 = recipe["config"]["process"][0]
     train = process0["train"]
-    train_on_turbo = bool(train.get("turbo_teacher_weight", False))
     batch_size = int(train.get("batch_size", 1) or 1)
     skip_first = bool(train.get("skip_first_sample", True))
-    mode = "true" if train_on_turbo else "false"
-    _log(
-        f"[pass] turbo_teacher_weight={mode} work={work_root} "
-        f"profile={profile}"
-    )
+    _log(f"[pass] work={work_root} profile={profile}")
     work_root.mkdir(parents=True, exist_ok=True)
     _train_lora(
         work_root,
@@ -1471,7 +1441,6 @@ def _run_single_pass(
     _assert_pass_artifacts(
         work_root,
         batch_size,
-        train_on_turbo=train_on_turbo,
         profile=profile,
         skip_first_sample=skip_first,
     )
@@ -1503,12 +1472,10 @@ def main() -> None:
     process0 = recipe["config"]["process"][0]
     sim = _parse_sim(process0)
     profile = bool(sim["profile"])
-    train_on_turbo = bool(process0["train"].get("turbo_teacher_weight", False))
-    mode = "true" if train_on_turbo else "false"
     _log(
         "Z-Image DiffSynth simulate_turbo_prior "
         f"(yaml={_default_yaml_path().name}; "
-        f"timestep_type=turbo_prior; turbo={mode}; "
+        f"timestep_type=turbo_prior; "
         f"profile={profile}; quantize={process0['model'].get('quantize')}) ..."
     )
     if not torch.cuda.is_available():
@@ -1545,10 +1512,10 @@ def main() -> None:
     te_path = process0["model"].get("te_name_or_path")
     if te_path:
         _log(f"[sim] te_name_or_path={te_path!r}")
-    work_root = base_work / ("turbo" if train_on_turbo else "base")
+    work_root = base_work / "base"
     work_root.mkdir(parents=True, exist_ok=True)
     _log(
-        f"2) Single pass: turbo_teacher_weight={mode} "
+        f"2) Single pass "
         f"(work={work_root}; fresh subprocess for CUDA isolation) ..."
     )
     child_env = os.environ.copy()
@@ -1563,9 +1530,7 @@ def main() -> None:
         env=child_env,
     )
     if rc != 0:
-        raise RuntimeError(
-            f"Pass (turbo_teacher_weight={mode}) failed with exit code {rc}"
-        )
+        raise RuntimeError(f"Pass failed with exit code {rc}")
 
     _log("Done.")
 

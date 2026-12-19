@@ -107,7 +107,7 @@ def _stored_alpha(path):
     return row[0]
 
 
-def _trainer(db, network, *, ui=True, main=True, sampling=None, saved=None, sd_network=None, wait=None):
+def _trainer(db, network, *, ui=True, main=True, sampling=None, sd_network=None, wait=None):
     trainer = ZImageDiffSynthTrainer.__new__(ZImageDiffSynthTrainer)
     trainer.sqlite_db_path = db
     trainer.job_id = "job-1"
@@ -116,7 +116,6 @@ def _trainer(db, network, *, ui=True, main=True, sampling=None, saved=None, sd_n
     trainer.sd = SimpleNamespace(
         network=network if sd_network is None else sd_network,
         _sampling_network=sampling,
-        _saved_train_network=saved,
     )
     accelerator = SimpleNamespace(is_main_process=main)
     if wait is not None:
@@ -280,17 +279,16 @@ def test_fractional_stored_value_raises_and_keeps_column(tmp_path, monkeypatch):
     _assert_weights(main, weights)
 
 
-def test_turbo_swap_updates_saved_train_network(tmp_path, monkeypatch):
+def test_sampling_network_alpha_updates_with_main(tmp_path, monkeypatch):
     _silence_log(monkeypatch)
     main, sampling = _pair()
     for module in sampling.unet_loras:
         module.scale = 0.25
-    db = _create_db(tmp_path / "turbo.db", 8.0)
+    db = _create_db(tmp_path / "sampling.db", 8.0)
     trainer = _trainer(
         db,
-        sampling,
+        main,
         sampling=sampling,
-        saved=main,
         sd_network=sampling,
     )
     trainer.apply_runtime_linear_alpha()
@@ -319,7 +317,6 @@ def test_wrapped_network_unwraps_without_duplicates(tmp_path, monkeypatch):
         main,
         sampling=sampling,
         sd_network=SimpleNamespace(module=main),
-        saved=SimpleNamespace(module=main),
     )
     trainer.apply_runtime_linear_alpha()
     assert seen == [main, sampling, main, sampling]

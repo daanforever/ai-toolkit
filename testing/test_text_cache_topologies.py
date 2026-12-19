@@ -79,7 +79,6 @@ def _default_model(device: torch.device) -> SimpleNamespace:
         refiner_unet=None,
         image_encoder=None,
         text_encoder_to=text_encoder_to,
-        _train_on_turbo=False,
     )
 
 
@@ -167,7 +166,7 @@ class _ForceNet(nn.Module):
             self.adapter.data = self.adapter.data.to(dtype=dtype)
 
 
-def _z_diffsynth_model(device: torch.device, *, train_on_turbo: bool) -> SimpleNamespace:
+def _z_diffsynth_model(device: torch.device) -> SimpleNamespace:
     raw = _TinyDiT().to(device)
     wrapper = _TinyWrapper(raw)
     sampling_inner = _TinyDiT().to(device)
@@ -193,18 +192,6 @@ def _z_diffsynth_model(device: torch.device, *, train_on_turbo: bool) -> SimpleN
     def move_sampling_transformer(dev):
         sampling.to(dev)
 
-    def apply_turbo_teacher_mode(enabled: bool):
-        model._train_on_turbo = bool(enabled)
-        if enabled:
-            place_training_dit("cpu")
-            move_sampling_transformer(device)
-            sampling_network.force_to(device, torch.float32)
-            model.network = sampling_network
-        else:
-            move_sampling_transformer("cpu")
-            model.network = network
-            move_main_network(device)
-
     model = SimpleNamespace(
         text_encoder=te,
         pipeline=None,
@@ -224,8 +211,6 @@ def _z_diffsynth_model(device: torch.device, *, train_on_turbo: bool) -> SimpleN
         _place_training_dit=place_training_dit,
         _move_main_network=move_main_network,
         _move_sampling_transformer=move_sampling_transformer,
-        apply_turbo_teacher_mode=apply_turbo_teacher_mode,
-        _train_on_turbo=train_on_turbo,
     )
     return model
 
@@ -233,7 +218,7 @@ def _z_diffsynth_model(device: torch.device, *, train_on_turbo: bool) -> SimpleN
 @pytest.mark.skipif(not _HAS_CUDA, reason="CUDA required for topology residency")
 def test_z_image_diffsynth_enter_parks_main_and_sampling():
     assert _CUDA is not None
-    model = _z_diffsynth_model(_CUDA, train_on_turbo=False)
+    model = _z_diffsynth_model(_CUDA)
     enter_text_cache_residency(model)
     assert _all_on(model._raw_dit, _CPU)
     assert _all_on(model.model, _CPU)
@@ -253,25 +238,12 @@ def _any_cuda(module: nn.Module) -> bool:
 @pytest.mark.skipif(not _HAS_CUDA, reason="CUDA required for topology residency")
 def test_z_image_diffsynth_normal_exit_main_active_sampling_cpu():
     assert _CUDA is not None
-    model = _z_diffsynth_model(_CUDA, train_on_turbo=False)
+    model = _z_diffsynth_model(_CUDA)
     enter_text_cache_residency(model)
     unload_text_encoder(model)
     exit_text_cache_residency(model)
     assert _all_on(model._raw_dit, _CUDA)
     assert _all_on(model._sampling_transformer, _CPU)
-    assert not (_any_cuda(model._raw_dit) and _any_cuda(model._sampling_transformer))
-
-
-@pytest.mark.skipif(not _HAS_CUDA, reason="CUDA required for topology residency")
-def test_z_image_diffsynth_turbo_exit_via_train_on_turbo():
-    assert _CUDA is not None
-    model = _z_diffsynth_model(_CUDA, train_on_turbo=True)
-    enter_text_cache_residency(model)
-    unload_text_encoder(model)
-    exit_text_cache_residency(model)
-    assert _all_on(model._sampling_transformer, _CUDA)
-    assert _all_on(model._raw_dit, _CPU)
-    assert model.network is model._sampling_network
     assert not (_any_cuda(model._raw_dit) and _any_cuda(model._sampling_transformer))
 
 
@@ -301,7 +273,6 @@ def test_z_image_sampling_transformer_enter_offload():
         refiner_unet=None,
         image_encoder=None,
         text_encoder_to=lambda dev, *a, **k: te.to(dev),
-        _train_on_turbo=False,
     )
     enter_text_cache_residency(model)
     assert _all_on(sampling, _CPU)
@@ -330,7 +301,6 @@ def test_z_image_sampling_transformer_normal_exit_stays_cpu():
         refiner_unet=None,
         image_encoder=None,
         text_encoder_to=lambda dev, *a, **k: te.to(dev),
-        _train_on_turbo=False,
     )
     enter_text_cache_residency(model)
     unload_text_encoder(model)
@@ -396,7 +366,6 @@ def _wan22_model(device: torch.device) -> SimpleNamespace:
         _place_training_dit=place_training_dit,
         _move_main_network=move_main_network,
         iter_text_cache_extra_non_te_owners=iter_extra,
-        _train_on_turbo=False,
     )
 
 
@@ -454,7 +423,6 @@ def test_wan21_i2v_enter_offloads_image_encoder():
         refiner_unet=None,
         image_encoder=ie,
         text_encoder_to=lambda dev, *a, **k: te.to(dev),
-        _train_on_turbo=False,
         model_config=SimpleNamespace(low_vram=True),
     )
     enter_text_cache_residency(model)
@@ -487,7 +455,6 @@ def test_wan21_i2v_low_vram_pre_enter_cpu_ie_stays_cpu_after_exit():
     sd.adapter = None
     sd.refiner_unet = None
     sd.image_encoder = ie
-    sd._train_on_turbo = False
     sd.model_config = SimpleNamespace(low_vram=True)
     sd.text_encoder_to = lambda dev, *a, **k: te.to(dev)
 
@@ -524,7 +491,6 @@ def test_wan21_i2v_non_low_vram_restore_remounts_image_encoder():
         refiner_unet=None,
         image_encoder=ie,
         text_encoder_to=lambda dev, *a, **k: te.to(dev),
-        _train_on_turbo=False,
         model_config=SimpleNamespace(low_vram=False),
     )
     enter_text_cache_residency(model)
@@ -543,44 +509,6 @@ def test_wan21_i2v_non_low_vram_restore_remounts_image_encoder():
 def _attach_fake_quant_payload(param: nn.Parameter, device: torch.device) -> None:
     param.qdata = torch.randn_like(param.data, device=device)
     param.scale = torch.tensor(1.0, device=device)
-
-
-@pytest.mark.skipif(not _HAS_CUDA, reason="CUDA required for topology residency")
-def test_z_image_diffsynth_real_set_device_state_skips_turbo_while_residency_active():
-    """Real ``set_device_state`` must not remount turbo while text-cache residency is active."""
-    assert _CUDA is not None
-    from unittest.mock import MagicMock
-
-    from extensions_built_in.diffusion_models.z_image_diffsynth.model import (
-        ZImageDiffSynthModel,
-    )
-
-    model = ZImageDiffSynthModel.__new__(ZImageDiffSynthModel)
-    model._train_on_turbo = True
-    model._text_cache_residency_active = True
-    model.vae = nn.Linear(2, 2)
-    model.model = nn.Linear(2, 2)
-    model.text_encoder = nn.Linear(2, 2)
-    model.adapter = None
-    model.refiner_unet = None
-    apply = MagicMock()
-    model.apply_turbo_teacher_mode = apply
-
-    state = {
-        "vae": {"training": False, "device": "cpu"},
-        "unet": {"training": False, "requires_grad": False, "device": str(_CUDA)},
-        "text_encoder": {"training": False, "requires_grad": False, "device": "cpu"},
-        "adapter": {"training": False, "requires_grad": False, "device": "cpu"},
-        "refiner_unet": {"training": False, "requires_grad": False, "device": "cpu"},
-    }
-    ZImageDiffSynthModel.set_device_state(model, state)
-    apply.assert_not_called()
-    # Forced CPU for base unet under turbo intent
-    assert _param_device(model.unet).type == "cpu"
-
-    model._text_cache_residency_active = False
-    ZImageDiffSynthModel.set_device_state(model, state)
-    apply.assert_called_once_with(True)
 
 
 @pytest.mark.skipif(not _HAS_CUDA, reason="CUDA required for topology residency")
@@ -619,7 +547,6 @@ def test_z_image_diffsynth_real_place_training_dit_enter_moves_quant_payload():
     model.image_encoder = None
     model.text_encoder = te
     model.pipeline = None
-    model._train_on_turbo = False
     model.text_encoder_to = lambda *a, **k: te.to(*a, **k)
 
     enter_text_cache_residency(model)
@@ -685,7 +612,6 @@ def _secondary_owners_model(device: torch.device) -> SimpleNamespace:
         assistant_lora=assistant_lora,
         accuracy_recovery_adapter=accuracy_recovery_adapter,
         text_encoder_to=text_encoder_to,
-        _train_on_turbo=False,
     )
 
 

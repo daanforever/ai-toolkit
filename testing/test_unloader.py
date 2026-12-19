@@ -106,7 +106,7 @@ def test_reload_then_unload_back_to_cpu_fake():
     assert _param_device(te).type == "cpu"
 
 
-def _make_residency_model(*, train_on_turbo: bool = False):
+def _make_residency_model():
     device = torch.device("cpu")
     te = nn.Linear(2, 2)
     unet = nn.Linear(2, 2)
@@ -132,10 +132,6 @@ def _make_residency_model(*, train_on_turbo: bool = False):
         order.append(("_move_sampling_transformer", str(torch.device(dev))))
         sampling.to(dev)
 
-    apply = MagicMock(
-        side_effect=lambda enabled: order.append(("apply_turbo_teacher_mode", str(bool(enabled))))
-    )
-
     model = SimpleNamespace(
         text_encoder=te,
         pipeline=None,
@@ -152,8 +148,6 @@ def _make_residency_model(*, train_on_turbo: bool = False):
         _place_training_dit=place,
         _move_main_network=move_main,
         _move_sampling_transformer=move_sampling,
-        apply_turbo_teacher_mode=apply,
-        _train_on_turbo=train_on_turbo,
         _order=order,
     )
     return model
@@ -178,13 +172,12 @@ def test_enter_uses_place_training_dit_when_present():
 
 
 def test_exit_uses_move_main_network_when_present():
-    model = _make_residency_model(train_on_turbo=False)
+    model = _make_residency_model()
     enter_text_cache_residency(model)
     unload_text_encoder(model)
     model._order.clear()
     exit_text_cache_residency(model)
     assert ("_move_main_network", "cpu") in model._order
-    assert not any(x[0] == "apply_turbo_teacher_mode" for x in model._order)
 
 
 def test_exit_falls_back_to_unet_move_without_move_main_network():
@@ -203,24 +196,12 @@ def test_exit_falls_back_to_unet_move_without_move_main_network():
         _sampling_transformer=None,
         _sampling_network=None,
         text_encoder_to=lambda dev, *a, **k: te.to(dev),
-        _train_on_turbo=False,
     )
     enter_text_cache_residency(model)
     unload_text_encoder(model)
     model.device_torch = torch.device("cpu")
     exit_text_cache_residency(model)
     assert _param_device(unet).type == "cpu"
-
-
-def test_exit_uses_turbo_teacher_mode_when_train_on_turbo():
-    model = _make_residency_model(train_on_turbo=True)
-    enter_text_cache_residency(model)
-    unload_text_encoder(model)
-    model._order.clear()
-    model.apply_turbo_teacher_mode.reset_mock()
-    exit_text_cache_residency(model)
-    model.apply_turbo_teacher_mode.assert_called_once_with(True)
-    assert not any(x[0] == "_move_main_network" for x in model._order)
 
 
 def test_enter_offloads_network_and_sampling():

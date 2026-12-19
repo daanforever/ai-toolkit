@@ -368,8 +368,6 @@ class BaseModel:
     def _unload_sampling_transformer_after_generate(self):
         if self._sampling_transformer is None:
             return
-        if getattr(self, "_train_on_turbo", False):
-            return
         self._sampling_transformer.to('cpu', dtype=self.torch_dtype)
         print_acc("\nUnloaded sampling transformer to CPU")
 

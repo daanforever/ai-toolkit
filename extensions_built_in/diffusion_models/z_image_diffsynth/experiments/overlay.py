@@ -127,7 +127,6 @@ def overlay_run(
 
     train["timestep_type"] = "turbo_prior"
     train["content_or_style"] = "balanced"
-    train["turbo_teacher_weight"] = True
 
     save = process0["save"]
     save["dtype"] = "fp32"

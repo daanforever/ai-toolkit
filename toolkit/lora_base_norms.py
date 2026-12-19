@@ -21,7 +21,6 @@ _SUPPORTED_ARCH = frozenset({"zimage", "zimage_diffsynth"})
 ASSISTANT_BASE_ERROR = (
     "base norms are not read when an assistant LoRA or accuracy recovery adapter changes the base weights"
 )
-AMBIGUOUS_BASE_ERROR = "ambiguous training base: turbo_teacher_weight and turbo_lora are both true"
 
 
 class ProjectionNorm:
@@ -240,31 +239,6 @@ def _unsupported(arch: object) -> BaseNormSnapshot:
     return BaseNormSnapshot("", None, "name_or_path", False, {}, f"base norms are not supported for arch {shown}")
 
 
-def _flag_error(train: object) -> Optional[str]:
-    if train is None:
-        return None
-    teacher = getattr(train, "turbo_teacher_weight", None)
-    turbo_lora = getattr(train, "turbo_lora", None)
-    if teacher is not None and not isinstance(teacher, bool):
-        return "turbo_teacher_weight is not a boolean"
-    if turbo_lora is not None and not isinstance(turbo_lora, bool):
-        return "turbo_lora is not a boolean"
-    if teacher is True and turbo_lora is True:
-        return AMBIGUOUS_BASE_ERROR
-    return None
-
-
-def _distinct_sampling(model: object) -> bool:
-    config = getattr(model, "model_config", None)
-    if config is None:
-        return False
-    sampling = getattr(config, "sampling_name_or_path", None)
-    main = getattr(config, "name_or_path", None)
-    if not isinstance(sampling, str) or sampling.strip() == "":
-        return False
-    return sampling != main
-
-
 def resolve_base_snapshot(network: object) -> BaseNormSnapshot:
     """Pick the norms of the transformer the active training adapter is applied to."""
     base = None
@@ -276,19 +250,8 @@ def resolve_base_snapshot(network: object) -> BaseNormSnapshot:
     arch = getattr(base, "arch", None)
     if arch not in _SUPPORTED_ARCH:
         return _unsupported(arch)
-    train = getattr(base, "_heatmap_train_config", None)
-    flag_error = _flag_error(train)
-    if flag_error is not None:
-        return BaseNormSnapshot("", None, "name_or_path", False, {}, flag_error)
-    teacher = bool(getattr(train, "turbo_teacher_weight", False)) if train is not None else False
-    wants_sampling = teacher or bool(getattr(base, "_train_on_turbo", False))
     cache = getattr(base, "_heatmap_base_norms", None)
     cache = cache if isinstance(cache, dict) else {}
-    if wants_sampling and _distinct_sampling(base):
-        snapshot = cache.get("sampling")
-        if isinstance(snapshot, BaseNormSnapshot):
-            return snapshot
-        return BaseNormSnapshot("", None, "sampling_name_or_path", False, {}, "sampling base norms were not captured")
     snapshot = cache.get("main")
     if isinstance(snapshot, BaseNormSnapshot):
         return snapshot

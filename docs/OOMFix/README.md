@@ -130,7 +130,7 @@ Candidates. Not a contract. First check is float8 on the frozen DiT. The repro d
 
 ### Testing
 
-- `testing/oom/repro.py` is the LoRA repro of the combat train shape. Dataset `datasets/chairs`, rank 64 on attention `to_q`/`to_k`/`to_v`, `train.dtype` fp32, Adafactor `beta2` 0.996 and `beta1` 0 with stochastic accumulation and rounding off, gradient checkpointing, refiners on, `turbo_lora` true, sampling off, `cuda_memory_fraction` `0.92`, `logging.debug` true. It calls `run_job` and prints one counter line per step.
+- `testing/oom/repro.py` is the LoRA repro of the combat train shape. Dataset `datasets/chairs`, rank 64 on attention `to_q`/`to_k`/`to_v`, `train.dtype` fp32, Adafactor `beta2` 0.996 and `beta1` 0 with stochastic accumulation and rounding off, gradient checkpointing, refiners on, sampling off, `cuda_memory_fraction` `0.92`, `logging.debug` true. It calls `run_job` and prints one counter line per step.
 - `logging.debug: true` enables `memory_debug` in `toolkit/util/debug.py` and `log_oom_layout`. The train step is wrapped with `memory_debug(print_acc, "Train step {step}", kind="cuda", layout=self.memory_layout)`. That prints `[DEBUG Train step N] CUDA alloc/reserved/cache/diff` and `[DEBUG Train step N] CUDA layout`.
 - The layout census lists owners from `memory_layout_owners` (`lora.params`, `lora.grads`, `optimizer.state`, `base.params`, `base.buffers`, `base.grads`, `vae`, `text_encoder`), then `other_live_tensors` grouped as `dtype shape grad= n= GiB`, then `untracked(autograd/C++)`. On OOM, `log_oom_layout` prints the same census as `[DEBUG OOM at train step N]` inside the `except`, while the failed step's tensors are still alive.
 - Direct run: `venv\Scripts\python.exe testing/oom/repro.py`

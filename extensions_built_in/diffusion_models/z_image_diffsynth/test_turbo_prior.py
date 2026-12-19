@@ -49,7 +49,6 @@ def _voronoi_deltas(centers: torch.Tensor) -> torch.Tensor:
 
 def _train_config(
     *,
-    turbo_t_jitter: float = 0.0,
     content_or_style: str = "balanced",
     steps: int = 1000,
     turbo_t_jitter_end=None,
@@ -57,8 +56,6 @@ def _train_config(
     cfg = SimpleNamespace(
         noise_scheduler="flowmatch",
         timestep_type="turbo_prior",
-        turbo_prior_steps=8,
-        turbo_t_jitter=turbo_t_jitter,
         num_train_timesteps=1000,
         min_denoising_steps=0,
         max_denoising_steps=999,
@@ -71,7 +68,6 @@ def _train_config(
 
 
 def _sample(
-    jitter: float,
     batch_size: int,
     content_or_style: str = "balanced",
     seed: int = 0,
@@ -80,10 +76,14 @@ def _sample(
     steps: int = 1000,
     turbo_t_jitter_end=None,
     turbo_slot_weighting=None,
+    pin_centers: bool = False,
 ):
     torch.manual_seed(seed)
+    if pin_centers:
+        steps = max(int(steps), 2)
+        step_num = steps - 1
+        turbo_t_jitter_end = 0.0
     cfg = _train_config(
-        turbo_t_jitter=jitter,
         content_or_style=content_or_style,
         steps=steps,
         turbo_t_jitter_end=turbo_t_jitter_end,
@@ -133,8 +133,6 @@ def _fake_trainer_init(
         do_prior_divergence=False,
         timestep_weighting="none",
         train_turbo=False,
-        turbo_prior_steps=8,
-        turbo_t_jitter=0.5,
     )
 
 
@@ -209,10 +207,10 @@ def test_sampling_weights_jitter0_content_style_bias_balanced_uniform():
 
     def _counts(mode: str):
         result = _sample(
-            jitter=0.0,
             batch_size=batch,
             content_or_style=mode,
             seed=0,
+            pin_centers=True,
         )
         keys = [round(float(x), 4) for x in result.timesteps.tolist()]
         assert set(keys) == want
@@ -233,7 +231,7 @@ def test_sampling_weights_jitter0_content_style_bias_balanced_uniform():
 
 def test_omitted_turbo_slot_weighting_uses_dsigma():
     """No turbo_slot_weighting key → no raise; jitter0 balanced hits all centers."""
-    result = _sample(jitter=0.0, batch_size=256, seed=0)
+    result = _sample(batch_size=256, seed=0, pin_centers=True)
     centers = _centers_static_8()
     got = {round(float(x), 4) for x in result.timesteps.tolist()}
     want = {round(float(x), 4) for x in centers.tolist()}
@@ -242,7 +240,7 @@ def test_omitted_turbo_slot_weighting_uses_dsigma():
 
 def test_explicit_dsigma_turbo_slot_weighting_ok():
     result = _sample(
-        jitter=0.0, batch_size=64, seed=0, turbo_slot_weighting="dsigma"
+        batch_size=64, seed=0, turbo_slot_weighting="dsigma", pin_centers=True
     )
     centers = _centers_static_8()
     got = {round(float(x), 4) for x in result.timesteps.tolist()}
@@ -253,7 +251,7 @@ def test_explicit_dsigma_turbo_slot_weighting_ok():
 @pytest.mark.parametrize("bad", ["uniform", "other", "mse"])
 def test_non_dsigma_turbo_slot_weighting_raises(bad):
     torch.manual_seed(0)
-    cfg = _train_config(turbo_t_jitter=0.0)
+    cfg = _train_config()
     cfg.turbo_slot_weighting = bad
     sched = SimpleNamespace(timesteps=torch.arange(1000, 0, -1).float())
     sampler = TimestepSampler(cfg, sched)
@@ -278,7 +276,6 @@ def test_jitter_anneal_default_end_zero_at_last_step():
     """Omitted turbo_t_jitter_end defaults to 0 → last step has zero jitter."""
     steps = 100
     result = _sample(
-        jitter=0.5,
         batch_size=256,
         seed=3,
         step_num=steps - 1,
@@ -297,7 +294,6 @@ def test_jitter_anneal_step0_uses_start():
     centers = _centers_static_8()
     deltas = _voronoi_deltas(centers)
     result = _sample(
-        jitter=0.5,
         batch_size=2048,
         seed=4,
         step_num=0,
@@ -322,7 +318,6 @@ def test_jitter_anneal_end_equals_start_constant():
     center_set = {round(float(x), 4) for x in centers.tolist()}
 
     r0 = _sample(
-        jitter=0.5,
         batch_size=512,
         seed=5,
         step_num=0,
@@ -330,7 +325,6 @@ def test_jitter_anneal_end_equals_start_constant():
         turbo_t_jitter_end=0.5,
     )
     r_last = _sample(
-        jitter=0.5,
         batch_size=512,
         seed=5,
         step_num=steps - 1,
@@ -351,7 +345,7 @@ def test_static_8_centers_match_helper_and_jitter0_set():
     expected = torch.tensor(EXPECTED_CENTERS, dtype=torch.float32)
     assert torch.allclose(centers, expected, atol=1.0)
 
-    result = _sample(jitter=0.0, batch_size=256, seed=0)
+    result = _sample(batch_size=256, seed=0, pin_centers=True)
     assert result.timestep_indices is None
     got = {round(float(x), 4) for x in result.timesteps.tolist()}
     want = {round(float(x), 4) for x in centers.tolist()}
@@ -365,10 +359,11 @@ def test_jitter_stays_in_voronoi_cells_and_last_slot_not_toward_zero():
     last_floor = float(centers[-1] - 2.0 * deltas[-1])
     assert last_floor > 50.0
 
-    for jitter in (0.5, 1.0):
-        # end=start so anneal does not collapse jitter at step 0 with default end=0
-        # (default end=0 is fine at step_num=0: progress=0 → start).
-        result = _sample(jitter=jitter, batch_size=2048, seed=1)
+    for jitter, kwargs in (
+        (0.5, {}),
+        (1.0, {"steps": 2, "step_num": 1, "turbo_t_jitter_end": 1.0}),
+    ):
+        result = _sample(batch_size=2048, seed=1, **kwargs)
         ts = result.timesteps.float()
         max_offset = jitter * 2.0 * deltas
         dists = (ts.unsqueeze(1) - centers.unsqueeze(0)).abs()
@@ -388,12 +383,14 @@ def test_jitter_stays_in_voronoi_cells_and_last_slot_not_toward_zero():
 
 def test_jitter_clamped_to_num_train_timesteps():
     """Slot-0 Voronoi jitter can exceed 1000 before clamp; after clamp t stays in [0, ntt]."""
-    for jitter in (0.5, 1.0):
+    for jitter, kwargs in (
+        (0.5, {"turbo_t_jitter_end": 0.5}),
+        (1.0, {"steps": 2, "step_num": 1, "turbo_t_jitter_end": 1.0}),
+    ):
         result = _sample(
-            jitter=jitter,
             batch_size=2048,
             seed=1,
-            turbo_t_jitter_end=jitter,
+            **kwargs,
         )
         ts = result.timesteps.float()
         assert float(ts.min()) >= 0.0
@@ -408,10 +405,10 @@ def test_jitter_clamped_to_num_train_timesteps():
 
 def test_gaussian_content_or_style_does_not_override_turbo_prior():
     result = _sample(
-        jitter=0.0,
         batch_size=128,
         content_or_style="gaussian",
         seed=2,
+        pin_centers=True,
     )
     assert result.timestep_indices is None
     centers = _centers_static_8()

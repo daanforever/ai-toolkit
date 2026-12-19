@@ -409,7 +409,6 @@ def test_optimizer_identity_survives_lifecycle_after_cpu_init(use_peft):
             main.force_to(dev, torch.float32),
         ),
         _move_sampling_transformer=lambda dev: sampling_base.to(dev),
-        _train_on_turbo=False,
     )
 
     enter_text_cache_residency(model)
@@ -486,7 +485,6 @@ def _build_residency_sd(*, train_device: torch.device) -> SimpleNamespace:
         _place_training_dit=lambda dev: unet.to(dev) or True,
         _move_main_network=lambda dev: (unet.to(dev), network.to(dev)),
         _move_sampling_transformer=lambda _dev: None,
-        _train_on_turbo=False,
         encode_prompt=lambda *a, **k: _make_embeds(),
         set_device_state_preset=MagicMock(),
     )
@@ -1131,7 +1129,6 @@ def _build_concept_slider_sd(*, train_device: torch.device) -> SimpleNamespace:
         _place_training_dit=lambda dev: unet.to(dev) or True,
         _move_main_network=lambda dev: (unet.to(dev), network.to(dev)),
         _move_sampling_transformer=lambda dev: sampling.to(dev),
-        _train_on_turbo=False,
     )
     return model
 
@@ -1286,7 +1283,6 @@ def _bind_prepare(process):
 
 def _prepare_harness(
     *,
-    train_on_turbo: bool,
     park_result: bool,
     place_sampling_on_cuda: bool,
 ):
@@ -1320,7 +1316,6 @@ def _prepare_harness(
         _sampling_transformer=sampling,
         _move_sampling_transformer=mover,
         _flush_cuda=flusher,
-        _train_on_turbo=train_on_turbo,
     )
     prepare_calls: List[Any] = []
 
@@ -1329,7 +1324,7 @@ def _prepare_harness(
             if obj is unet:
                 assert next(sampling.parameters()).device.type == "cpu"
                 order.append("prepare_unet")
-                if _HAS_CUDA and _CUDA is not None and not train_on_turbo:
+                if _HAS_CUDA and _CUDA is not None:
                     obj.to(_CUDA)
                     assert next(sampling.parameters()).device.type == "cpu"
             prepare_calls.append(obj)
@@ -1353,7 +1348,6 @@ def test_prepare_false_parks_sampling_before_unet():
     """Non-turbo prepare hosts unet once, only after sampling is on CPU."""
     place_cuda = bool(_HAS_CUDA)
     process, order, calls, unet, sampling = _prepare_harness(
-        train_on_turbo=False,
         park_result=True,
         place_sampling_on_cuda=place_cuda,
     )
@@ -1375,7 +1369,6 @@ def test_prepare_false_parks_sampling_before_unet():
 
 def test_prepare_false_noop_park_skips_flush():
     process, order, calls, unet, _sampling = _prepare_harness(
-        train_on_turbo=False,
         park_result=False,
         place_sampling_on_cuda=False,
     )
@@ -1383,35 +1376,3 @@ def test_prepare_false_noop_park_skips_flush():
     assert calls.count(unet) == 1
     assert "flush" not in order
     assert order.index("park") < order.index("prepare_unet")
-
-
-def test_prepare_true_skips_unet_and_leaves_base_on_cpu():
-    """Turbo prepare must not host the frozen base beside the sampling DiT."""
-    place_cuda = bool(_HAS_CUDA)
-    process, order, calls, unet, sampling = _prepare_harness(
-        train_on_turbo=True,
-        park_result=True,
-        place_sampling_on_cuda=place_cuda,
-    )
-    unet_to = []
-    orig_to = unet.to
-
-    def spy_to(*args, **kwargs):
-        target = args[0] if args else kwargs.get("device")
-        if target is not None and torch.device(target).type == "cuda":
-            unet_to.append(str(torch.device(target)))
-        return orig_to(*args, **kwargs)
-
-    unet.to = spy_to
-    process._apply_accelerator_prepare()
-    assert unet not in calls
-    assert "prepare_unet" not in order
-    assert "park" not in order
-    assert unet_to == []
-    assert next(unet.parameters()).device.type == "cpu"
-    if place_cuda:
-        assert next(sampling.parameters()).device.type == "cuda"
-    assert calls.count(process.sd.network) == 1
-    assert calls.count(process.optimizer) == 1
-    assert calls.count(process.lr_scheduler) == 1
-    assert unet not in process.modules_being_trained

@@ -180,9 +180,9 @@ class TimestepSampler:
         option: if present and not ``dsigma``, raise; if omitted, still dsigma
         family for content/style (balanced is equal weights).
 
-        Jitter anneals from ``turbo_t_jitter`` (start) to ``turbo_t_jitter_end``
-        over training steps: j = lerp(start, end, step_num / max(steps-1, 1)).
-        Constant when end == start. Returned ``t`` is clamped to
+        Jitter anneals from 0.5 to ``turbo_t_jitter_end`` over training steps:
+        j = lerp(0.5, end, step_num / max(steps-1, 1)).
+        Constant when end == 0.5. Returned ``t`` is clamped to
         ``[0, num_train_timesteps]`` so slot-0 jitter cannot exceed the train scale.
         """
         from extensions_built_in.diffusion_models.z_image_diffsynth.turbo_schedule import (
@@ -198,8 +198,8 @@ class TimestepSampler:
                     f"got {slot_weighting!r}"
                 )
 
-        n_steps = int(getattr(self.train_config, "turbo_prior_steps", 8) or 8)
-        jitter_start = float(getattr(self.train_config, "turbo_t_jitter", 0.5) or 0.0)
+        n_steps = 8
+        jitter_start = 0.5
         jitter_end = float(getattr(self.train_config, "turbo_t_jitter_end", 0.0) or 0.0)
         train_steps = int(getattr(self.train_config, "steps", 1) or 1)
         progress = float(step_num) / float(max(train_steps - 1, 1))

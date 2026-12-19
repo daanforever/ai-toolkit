@@ -809,15 +809,9 @@ class BaseSDTrainProcess(BaseTrainProcess):
             flush()
 
     def _prepare_base_unet(self) -> None:
-        """Prepare the base DiT only when it is the train DiT, after sampling is parked.
-
-        ``_train_on_turbo`` leaves the frozen base on CPU. ``accelerator.prepare``
-        would move it onto CUDA beside the sampling DiT.
-        """
+        """Prepare the base DiT after sampling is parked."""
         unet = getattr(self.sd, "unet", None)
         if unet is None:
-            return
-        if bool(getattr(self.sd, "_train_on_turbo", False)):
             return
         self._park_sampling_dit_before_base_prepare()
         self.sd.unet = self.accelerator.prepare(unet)
@@ -1423,8 +1417,6 @@ class BaseSDTrainProcess(BaseTrainProcess):
         self.hook_after_sd_init_before_load()
         # run base sd process run
         self.sd.load_model()
-        # Heatmap base selection reads these flags at save time, including runtime turbo changes.
-        self.sd._heatmap_train_config = self.train_config
         
         # compile the model if needed
         if self.model_config.compile:

@@ -36,10 +36,7 @@ config:
         save_format: "safetensors"
         push_to_hub: false
       train:
-        turbo_prior_steps: 8
-        turbo_t_jitter: 0.5
         turbo_t_jitter_end: 0
-        turbo_teacher_weight: false
         lr: 0.0001
         noise_offset: 0.1
         min_snr_gamma: 0

@@ -53,9 +53,6 @@ _RUNTIME_CLEARABLE_COLUMNS = frozenset({
     "runtime_fixed_cycle_seed",
     "runtime_fixed_cycle_weight_peak_timesteps",
     "runtime_fixed_cycle_weight_sigma",
-    "runtime_turbo_prior_steps",
-    "runtime_turbo_t_jitter",
-    "runtime_turbo_teacher_weight",
     "runtime_linear_alpha",
 })
 
@@ -931,92 +928,6 @@ class DiffusionTrainer(SDTrainer):
                 print_acc(f"\nruntime timestep_type from UI/DB: {value}")
         self._clear_runtime_columns("runtime_timestep_type")
 
-    def get_runtime_turbo_prior_params(self):
-        """Read runtime_turbo_prior_steps, runtime_turbo_t_jitter from DB. Returns (steps, jitter) or (None, None)."""
-        if not self.is_ui_trainer:
-            return (None, None)
-
-        def _read():
-            try:
-                with self._db_connect() as conn:
-                    cursor = conn.cursor()
-                    cursor.execute(
-                        "SELECT runtime_turbo_prior_steps, runtime_turbo_t_jitter "
-                        "FROM RuntimeParams WHERE jobId = ?",
-                        (self.job_id,),
-                    )
-                    row = cursor.fetchone()
-                    if row is None:
-                        return (None, None)
-                    steps = int(row[0]) if row[0] is not None else None
-                    jitter = float(row[1]) if row[1] is not None else None
-                    return (steps, jitter)
-            except sqlite3.OperationalError:
-                # DB not migrated yet (columns missing)
-                return (None, None)
-
-        return _read()
-
-    def apply_runtime_turbo_prior_params(self):
-        """If runtime turbo_prior steps/jitter are set in DB, apply them to train_config."""
-        if not self.is_ui_trainer:
-            return
-        steps, jitter = self.get_runtime_turbo_prior_params()
-        if steps is None and jitter is None:
-            return
-        cols = []
-        if steps is not None:
-            if steps != self.train_config.turbo_prior_steps:
-                self.train_config.turbo_prior_steps = steps
-            cols.append("runtime_turbo_prior_steps")
-        if jitter is not None:
-            if jitter != self.train_config.turbo_t_jitter:
-                self.train_config.turbo_t_jitter = jitter
-            cols.append("runtime_turbo_t_jitter")
-        if is_debug_enabled() and cols:
-            print_acc(
-                f"\nruntime turbo_prior from UI/DB: "
-                f"steps={self.train_config.turbo_prior_steps}, "
-                f"jitter={self.train_config.turbo_t_jitter}"
-            )
-        self._clear_runtime_columns(*cols)
-
-    def get_runtime_turbo_teacher_weight(self):
-        """Read runtime_turbo_teacher_weight from DB. Returns bool or None."""
-        if not self.is_ui_trainer:
-            return None
-
-        def _read():
-            try:
-                return self._get_runtime_scalar("runtime_turbo_teacher_weight", bool)
-            except sqlite3.OperationalError:
-                # DB not migrated yet (column missing)
-                return None
-
-        return _read()
-
-    def apply_runtime_turbo_teacher_weight(self):
-        """If runtime_turbo_teacher_weight is set in DB, apply it to train_config.
-
-        ``apply_runtime_turbo_teacher_mode`` runs before the column is cleared.
-        ValueError from that hook leaves the column in place.
-        """
-        if not self.is_ui_trainer:
-            return
-        value = self.get_runtime_turbo_teacher_weight()
-        if value is None:
-            return
-        enabled = bool(value)
-        current = bool(getattr(self.train_config, "turbo_teacher_weight", False))
-        if enabled != current:
-            if hasattr(self, "apply_runtime_turbo_teacher_mode"):
-                self.apply_runtime_turbo_teacher_mode(enabled)
-            else:
-                self.train_config.turbo_teacher_weight = enabled
-            if is_debug_enabled():
-                print_acc(f"\nruntime turbo_teacher_weight from UI/DB: {value}")
-        self._clear_runtime_columns("runtime_turbo_teacher_weight")
-
     def get_runtime_timestep_weighting(self):
         """Read runtime_timestep_weighting from DB (only when is_ui_trainer). Returns str or None."""
         return self._get_runtime_scalar("runtime_timestep_weighting", str)
@@ -1526,8 +1437,6 @@ class DiffusionTrainer(SDTrainer):
             self.apply_runtime_content_or_style()
             self.apply_runtime_fixed_cycle_params()
             self.apply_runtime_timestep_type()
-            self.apply_runtime_turbo_prior_params()
-            self.apply_runtime_turbo_teacher_weight()
             self.apply_runtime_timestep_weighting()
             self.apply_runtime_batch_size()
             self.apply_runtime_dataset_num_repeats()

@@ -1,7 +1,7 @@
 """Short Z-Image LoRA run for the CUDA memory-cap step-time problem.
 
 Combat train shape: rank 64 attention LoRA, train dtype fp32, refiners on,
-turbo_lora on, cuda_memory_fraction 0.92.
+cuda_memory_fraction 0.92.
 Sampling stays off and the step count stays short so the log is train steps.
 Same `run_job` path as training, so `train.cuda_memory_fraction` is applied.
 `run.py` does not set `max_split_size_mb`. This file sets it only when
@@ -246,7 +246,7 @@ def _install_activation_probe() -> None:
         out = original(self, latent_model_input, timestep, text_embeddings, *args, **kwargs)
         if torch.is_grad_enabled():
             _log_activation_census(
-                latent_model_input, bool(getattr(self, "_train_on_turbo", False))
+                latent_model_input, False
             )
         return out
 
@@ -363,7 +363,6 @@ def _job_config(
                             "beta1": 0,
                         },
                         "unload_text_encoder": False,
-                        "turbo_lora": True,
                         "cache_text_embeddings": True,
                         "ema_config": {"use_ema": False, "ema_decay": 0.99},
                         "skip_first_sample": True,

@@ -73,10 +73,7 @@ export const defaultJobConfig: JobConfig = {
           timestep_type: 'sigmoid',
           timestep_weighting: 'none',
           content_or_style: 'balanced',
-          turbo_prior_steps: 8,
-          turbo_t_jitter: 0.5,
           turbo_t_jitter_end: 0,
-          turbo_teacher_weight: false,
           optimizer_params: {
             weight_decay: 1e-4,
           },

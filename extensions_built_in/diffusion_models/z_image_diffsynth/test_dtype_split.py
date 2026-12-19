@@ -524,8 +524,6 @@ class TestTimestepSamplerTrainDtype(unittest.TestCase):
         cfg = SimpleNamespace(
             noise_scheduler="flowmatch",
             timestep_type="turbo_prior",
-            turbo_prior_steps=8,
-            turbo_t_jitter=0.0,
             num_train_timesteps=1000,
             min_denoising_steps=0,
             max_denoising_steps=999,

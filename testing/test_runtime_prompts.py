@@ -138,7 +138,6 @@ def _make_recache_trainer(
     caching: bool,
     unload_te: bool = False,
     train_device: Optional[torch.device] = None,
-    train_on_turbo: bool = False,
     start_with_fake_te: bool = True,
 ) -> Any:
     """Tiny real-module fixture for behavioral runtime recache sequence tests."""
@@ -155,7 +154,7 @@ def _make_recache_trainer(
     te = _TinyLinear(2).to(device if not start_with_fake_te else _CPU)
     unet = _TinyLinear(2).to(device)
     network = _TinyLoRANetwork(2).to(device)
-    sampling = _TinyLinear(2).to(_CPU if not train_on_turbo else device)
+    sampling = _TinyLinear(2).to(_CPU)
 
     def text_encoder_to(dev, *a, **k):
         live = t.sd.text_encoder
@@ -164,19 +163,6 @@ def _make_recache_trainer(
         real = getattr(t.sd, "_real_text_encoder", None)
         if isinstance(real, nn.Module):
             real.to(dev)
-
-    turbo_calls: List[bool] = []
-
-    def apply_turbo_teacher_mode(enabled: bool):
-        turbo_calls.append(bool(enabled))
-        if enabled:
-            unet.to(_CPU)
-            network.force_to(_CPU, torch.float32)
-            sampling.to(device)
-        else:
-            unet.to(device)
-            network.force_to(device, torch.float32)
-            sampling.to(_CPU)
 
     t.sd = SimpleNamespace(
         text_encoder=te,
@@ -193,9 +179,6 @@ def _make_recache_trainer(
             network.force_to(dev, torch.float32),
         ),
         _move_sampling_transformer=lambda dev: sampling.to(dev),
-        _train_on_turbo=train_on_turbo,
-        apply_turbo_teacher_mode=apply_turbo_teacher_mode,
-        _turbo_calls=turbo_calls,
     )
     if start_with_fake_te and caching:
         # Mid-train caching state: Fake live, real stashed on CPU, backbone on train device.
@@ -203,10 +186,7 @@ def _make_recache_trainer(
         unload_text_encoder(t.sd)
         unet.to(device)
         network.force_to(device, torch.float32)
-        if train_on_turbo:
-            apply_turbo_teacher_mode(True)
-        else:
-            sampling.to(_CPU)
+        sampling.to(_CPU)
     elif not caching:
         # Unload-only: real TE stays attached (typically CPU between steps).
         te.to(_CPU)
@@ -426,20 +406,12 @@ def test_recache_unload_only_path(monkeypatch):
 
 
 def test_recache_normal_restore_layout_cpu():
-    t = _make_recache_trainer(caching=True, train_device=_CPU, train_on_turbo=False)
+    t = _make_recache_trainer(caching=True, train_device=_CPU)
     t._recache_sample_prompts_runtime()
     assert devices_equal(next(t.sd.unet.parameters()).device, _CPU)
     assert devices_equal(next(t.sd.network.parameters()).device, _CPU)
     assert devices_equal(next(t.sd._sampling_transformer.parameters()).device, _CPU)
     assert isinstance(t.sd.text_encoder, FakeTextEncoder)
-
-
-def test_recache_turbo_restore_layout_cpu():
-    t = _make_recache_trainer(caching=True, train_device=_CPU, train_on_turbo=True)
-    t._recache_sample_prompts_runtime()
-    assert t.sd._turbo_calls and t.sd._turbo_calls[-1] is True
-    assert devices_equal(next(t.sd.unet.parameters()).device, _CPU)
-    assert devices_equal(next(t.sd._sampling_transformer.parameters()).device, _CPU)
 
 
 @pytest.mark.parametrize(
@@ -564,7 +536,7 @@ def test_apply_prompts_nulls_column_and_keeps_row(tmp_path):
 @pytest.mark.skipif(not _HAS_CUDA, reason="CUDA required for residency check")
 def test_recache_cuda_normal_restore_no_coresidency():
     assert _CUDA is not None
-    t = _make_recache_trainer(caching=True, train_device=_CUDA, train_on_turbo=False)
+    t = _make_recache_trainer(caching=True, train_device=_CUDA)
     t._recache_sample_prompts_runtime()
     assert isinstance(t.sd.text_encoder, FakeTextEncoder)
     assert _any_on(t.sd.unet, _CUDA)
@@ -572,13 +544,3 @@ def test_recache_cuda_normal_restore_no_coresidency():
     assert not _any_on(t.sd._sampling_transformer, _CUDA)
     _assert_no_te_backbone_coresidency(t.sd)
 
-
-@pytest.mark.skipif(not _HAS_CUDA, reason="CUDA required for turbo residency check")
-def test_recache_cuda_turbo_restore_no_coresidency():
-    assert _CUDA is not None
-    t = _make_recache_trainer(caching=True, train_device=_CUDA, train_on_turbo=True)
-    t._recache_sample_prompts_runtime()
-    assert t.sd._turbo_calls and t.sd._turbo_calls[-1] is True
-    assert not _any_on(t.sd.unet, _CUDA)
-    assert _any_on(t.sd._sampling_transformer, _CUDA)
-    _assert_no_te_backbone_coresidency(t.sd)

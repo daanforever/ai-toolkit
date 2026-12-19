@@ -15,7 +15,6 @@ from torch import nn
 from jobs.process.BaseSDTrainProcess import BaseSDTrainProcess
 from toolkit.lora_base_norms import (
     ASSISTANT_BASE_ERROR,
-    AMBIGUOUS_BASE_ERROR,
     BaseNormSnapshot,
     ProjectionNorm,
     capture_dense_projection_norms,
@@ -76,11 +75,6 @@ def _base(norms, **flags):
             accuracy_recovery_adapter=None,
             qtype="bf16",
         ),
-        _heatmap_train_config=SimpleNamespace(
-            turbo_teacher_weight=flags.get("teacher", False),
-            turbo_lora=flags.get("turbo_lora", False),
-        ),
-        _train_on_turbo=flags.get("live_turbo", flags.get("teacher", False)),
         _heatmap_base_norms=cache,
     )
 
@@ -247,30 +241,6 @@ def test_rename_keeps_the_save_id(tmp_path):
     assert os.path.isfile(os.path.join(tmp_path, ".heatmaps", f"{save_id}.json"))
 
 
-def test_sampling_snapshot_follows_the_active_base():
-    main_norm = {"layers.0.attention.to_q": ProjectionNorm(10.0, 1.0, 2, 2)}
-    sampling = BaseNormSnapshot("D:/turbo", "D:/turbo", "sampling_name_or_path", True, {
-        "layers.0.attention.to_q": ProjectionNorm(4.0, 0.5, 2, 2)
-    }, None)
-    teacher = _base(main_norm, teacher=True, sampling_path="D:/turbo", sampling_snapshot=sampling)
-    plain = _base(main_norm, sampling_path="D:/turbo", sampling_snapshot=sampling)
-    assert resolve_base_snapshot(_network(teacher)).reference == "D:/turbo"
-    assert resolve_base_snapshot(_network(plain)).reference == "D:/models/z-image"
-    same_path = _base(main_norm, teacher=True, sampling_path="D:/models/z-image", sampling_snapshot=sampling)
-    assert resolve_base_snapshot(_network(same_path)).reference == "D:/models/z-image"
-
-
-def test_ambiguous_turbo_flags_block_relative_metrics(tmp_path):
-    base = _base({}, teacher=True, turbo_lora=True, sampling_path="D:/turbo")
-    path = os.path.join(tmp_path, "job.safetensors")
-    tensors = _pair("diffusion_model.layers.0.attention.to_q", torch.eye(2), torch.eye(2), torch.tensor(1.0))
-    save_id = save_lora_checkpoint(tensors, path, None, _network(base))
-    heatmap = _read_sidecar(tmp_path, save_id)["heatmap"]
-    assert heatmap["base_error"] == AMBIGUOUS_BASE_ERROR
-    assert heatmap["metrics"]["relative_update"] == [[None]]
-    assert heatmap["metrics"]["frobenius"][0][0] is not None
-
-
 def test_wrong_shape_and_unmatched_base_are_empty_cells(tmp_path):
     norms = {"layers.0.attention.to_q": ProjectionNorm(3.0, 1.0, 4, 4)}
     path = os.path.join(tmp_path, "job.safetensors")
@@ -322,17 +292,16 @@ def test_trainer_underscore_keys_match_canonical_norms_and_the_active_base(tmp_p
         100.0 * q_fro / 10.0
     )
 
-    turbo_path = os.path.join(tmp_path, "turbo.safetensors")
-    turbo_id = save_lora_checkpoint(
+    sampling_path = os.path.join(tmp_path, "with_sampling.safetensors")
+    sampling_id = save_lora_checkpoint(
         _pair(prefix, torch.eye(2), torch.eye(2), torch.tensor(2.0)),
-        turbo_path,
+        sampling_path,
         None,
-        _network(_base(main_norm, teacher=True, sampling_path="D:/turbo", sampling_snapshot=sampling)),
+        _network(_base(main_norm, sampling_path="D:/turbo", sampling_snapshot=sampling)),
     )
-    turbo = _read_sidecar(tmp_path, turbo_id)["heatmap"]
-    assert turbo["base"]["source"] == "sampling_name_or_path"
-    assert turbo["base_rms"][0][0] == pytest.approx(0.25)
-    assert turbo["metrics"]["relative_update"][0][0] == pytest.approx(100.0 * turbo["metrics"]["frobenius"][0][0] / 4.0)
+    with_sampling = _read_sidecar(tmp_path, sampling_id)["heatmap"]
+    assert with_sampling["base"]["source"] == "name_or_path"
+    assert with_sampling["base_rms"][0][0] == pytest.approx(1.0)
 
 
 def test_collapsed_underscore_alias_does_not_pick_a_norm(tmp_path):

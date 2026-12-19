@@ -30,7 +30,6 @@ def _stub_model(*, with_sampling=True, can_merge_in=True):
 
     model = ZImageDiffSynthModel.__new__(ZImageDiffSynthModel)
     model.device_torch = torch.device("cpu")
-    model._train_on_turbo = False
     model.network = _make_net(can_merge_in=can_merge_in)
     if with_sampling:
         model._sampling_transformer = object()
@@ -93,7 +92,7 @@ def test_hook_before_train_loop_disables_merge_in(monkeypatch):
     from extensions_built_in.diffusion_models.z_image_diffsynth.trainer import (
         ZImageDiffSynthTrainer,
     )
-    from extensions_built_in.diffusion_models.z_image_diffsynth.test_turbo_teacher import (
+    from extensions_built_in.diffusion_models.z_image_diffsynth.test_dit_residency import (
         _base_cfg,
         _patch_diffusion_trainer_init,
     )
@@ -101,7 +100,6 @@ def test_hook_before_train_loop_disables_merge_in(monkeypatch):
 
     _patch_diffusion_trainer_init(
         monkeypatch,
-        turbo_teacher_weight=False,
         sampling_name_or_path="/tmp/turbo",
     )
     monkeypatch.setattr(SDTrainer, "hook_before_train_loop", lambda self: None)
@@ -118,7 +116,7 @@ def test_hook_before_train_loop_disables_merge_in(monkeypatch):
         _sampling_network=samp,
         network=main,
         gradient_checkpointing=True,
-        apply_turbo_teacher_mode=lambda enabled: None,
+        _restore_train_residency=lambda: None,
     )
     trainer = ZImageDiffSynthTrainer(0, None, _base_cfg())
     trainer.is_ui_trainer = False

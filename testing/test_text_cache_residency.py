@@ -253,7 +253,6 @@ def _build_model(
     with_pipeline: bool = False,
     use_peft: bool = False,
     with_quant_payload_on_unet: bool = False,
-    train_on_turbo: bool = False,
 ) -> SimpleNamespace:
     te = _TinyLinear(4).to(device)
     te2 = _TinyLinear(4).to(device) if as_list_te else None
@@ -308,19 +307,6 @@ def _build_model(
         move_log.append(("_move_sampling_transformer", str(torch.device(dev))))
         sampling.to(dev)
 
-    def apply_turbo_teacher_mode(enabled: bool):
-        move_log.append(("apply_turbo_teacher_mode", str(bool(enabled))))
-        if enabled:
-            unet.to("cpu")
-            network.force_to("cpu", torch.float32)
-            sampling.to(device)
-            sampling_network.force_to(device, torch.float32)
-        else:
-            sampling.to("cpu")
-            sampling_network.force_to("cpu", torch.float32)
-            unet.to(device)
-            network.force_to(device, torch.float32)
-
     opt_params = network.parameters_for_optimizer()
     optimizer = torch.optim.SGD(opt_params, lr=1e-3)
     opt_ids = {id(p) for g in optimizer.param_groups for p in g["params"]}
@@ -341,8 +327,6 @@ def _build_model(
         _place_training_dit=place_training_dit,
         _move_main_network=move_main_network,
         _move_sampling_transformer=move_sampling_transformer,
-        apply_turbo_teacher_mode=apply_turbo_teacher_mode,
-        _train_on_turbo=train_on_turbo,
         _move_log=move_log,
         _optimizer=optimizer,
         _opt_ids=opt_ids,
@@ -387,20 +371,6 @@ def _assert_normal_restore_layout(model: Any, train_device: torch.device) -> Non
         assert not (
             _any_on(model.unet, _CUDA) and _any_on(model._sampling_transformer, _CUDA)
         ), "normal exit must not co-reside main and sampling transformers on CUDA"
-
-
-def _assert_turbo_restore_layout(model: Any, train_device: torch.device) -> None:
-    assert _all_on(model._sampling_transformer, train_device), (
-        "turbo exit: sampling transformer on train device"
-    )
-    assert _all_on(model.unet, _CPU), "turbo exit: main transformer on CPU"
-    assert devices_equal(model._shared_main_param.device, train_device), (
-        "turbo exit: shared network params on train device"
-    )
-    if _HAS_CUDA and _CUDA is not None and devices_equal(train_device, _CUDA):
-        assert not (
-            _any_on(model.unet, _CUDA) and _any_on(model._sampling_transformer, _CUDA)
-        ), "turbo exit must not co-reside main and sampling transformers on CUDA"
 
 
 # ---------------------------------------------------------------------------
@@ -598,22 +568,12 @@ def test_regression_enter_moves_quantized_payloads_off_cuda():
 @pytest.mark.skipif(not _HAS_CUDA, reason="CUDA required")
 def test_regression_normal_restore_layout_after_unload():
     assert _CUDA is not None
-    model = _build_model(device=_CUDA, train_on_turbo=False)
+    model = _build_model(device=_CUDA)
     enter_text_cache_residency(model)
     unload_text_encoder(model)
     _assert_no_real_te_on_cuda(model)
     exit_text_cache_residency(model)
     _assert_normal_restore_layout(model, _CUDA)
-
-
-@pytest.mark.skipif(not _HAS_CUDA, reason="CUDA required")
-def test_regression_turbo_restore_layout_after_unload():
-    assert _CUDA is not None
-    model = _build_model(device=_CUDA, train_on_turbo=True)
-    enter_text_cache_residency(model)
-    unload_text_encoder(model)
-    exit_text_cache_residency(model)
-    _assert_turbo_restore_layout(model, _CUDA)
 
 
 @pytest.mark.skipif(not _HAS_CUDA, reason="CUDA required")
@@ -645,7 +605,7 @@ def test_regression_repeated_enter_idempotent_no_extra_owner_moves():
 def test_regression_second_exit_is_noop_or_lifecycle_error():
     """Second exit after a completed restore is no-op or explicit lifecycle error."""
     device = _CUDA if _HAS_CUDA else _CPU
-    model = _build_model(device=device, train_on_turbo=False)
+    model = _build_model(device=device)
     enter_text_cache_residency(model)
     unload_text_encoder(model)
     exit_text_cache_residency(model)
@@ -722,7 +682,6 @@ def test_enter_moves_list_only_lora_via_force_to():
         _sampling_transformer=None,
         _sampling_network=None,
         text_encoder_to=text_encoder_to,
-        _train_on_turbo=False,
     )
     enter_text_cache_residency(model)
     assert force_calls, "enter must call network.force_to for list-only LoRA"
@@ -784,7 +743,6 @@ def test_enter_partial_te_move_fails_without_activating_lifecycle():
         _sampling_transformer=None,
         _sampling_network=None,
         text_encoder_to=partial_text_encoder_to,
-        _train_on_turbo=False,
     )
     with pytest.raises(RuntimeError, match=r"text_encoder|still not on"):
         enter_text_cache_residency(model)
@@ -893,7 +851,6 @@ def _make_recache_trainer_cuda() -> Any:
         _place_training_dit=lambda dev: unet.to(dev) or True,
         _move_main_network=lambda dev: (unet.to(dev), network.force_to(dev, torch.float32)),
         _move_sampling_transformer=lambda dev: sampling.to(dev),
-        _train_on_turbo=False,
     )
     unload_text_encoder(t.sd)
     unet.to(_CUDA)
@@ -1077,7 +1034,6 @@ def _aux_owner_model(
         adapter=adapter,
         refiner_unet=refiner,
         image_encoder=None,
-        _train_on_turbo=False,
     )
 
     def text_encoder_to(dev, *a, **k):
